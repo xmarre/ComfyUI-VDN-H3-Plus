@@ -1,3 +1,9 @@
+## Unreleased
+
+VDN post-forward adapters now declare support for row-wise execution. Compatible H3 blocks can fuse MLP residuals while still calling the adapter for each partition. Older builds ignore the declaration. Partition sizes can affect low-precision rounding.
+The temporal shift load uses an explicit boolean predicate for compatibility with the Triton 3.9 interpreter.
+
+
 # ComfyUI-VDN-H3-Plus v1.5.11
 
 ## High-grid memory fixes

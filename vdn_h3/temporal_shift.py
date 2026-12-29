@@ -76,7 +76,8 @@ if triton is not None:
     def _load_frame(x_ptr, frame, frames, frame_elements, offsets, mask):
         valid = (frame >= 0) & (frame < frames)
         safe = tl.minimum(tl.maximum(frame, 0), frames - 1).to(tl.int64)
-        values = tl.load(x_ptr + safe * frame_elements + offsets, mask=mask & valid, other=0.0)
+        # An explicit comparison keeps the broadcast predicate boolean in the Triton interpreter.
+        values = tl.load(x_ptr + safe * frame_elements + offsets, mask=(mask & valid) != 0, other=0.0)
         return values.to(tl.float32)
 
     @triton.jit

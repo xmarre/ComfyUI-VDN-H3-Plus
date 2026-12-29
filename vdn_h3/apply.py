@@ -420,6 +420,10 @@ class _PostForwardLoRA:
     forward.
     """
 
+    # Both low-rank projections and the optional bias operate independently
+    # per row. No activation survives the call, even on the tiled path.
+    comfy_rowwise_forward_hook = True
+
     def __init__(self, terms, bias_terms=()):
         self.terms = tuple(
             (down.detach(), up.detach(), float(scale))
