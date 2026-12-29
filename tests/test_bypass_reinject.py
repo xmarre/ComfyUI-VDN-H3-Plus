@@ -300,3 +300,19 @@ def test_post_forward_gradient_mode_keeps_functional_result(monkeypatch):
     result.sum().backward()
     assert x.grad is not None
     assert torch.isfinite(x.grad).all()
+
+
+@torch.inference_mode()
+def test_post_forward_row_partition_contract(monkeypatch):
+    from vdn_h3 import apply
+
+    monkeypatch.setattr(apply, "_POST_FORWARD_DELTA_TILE_BYTES", 64)
+    layer = nn.Linear(8, 8, bias=False)
+    down, up = torch.randn(3, 8), torch.randn(8, 3)
+    bias = torch.randn(8)
+    hook = apply._PostForwardLoRA([(down, up, 0.25)], [(bias, 0.5)])
+    assert vars(type(hook))["comfy_rowwise_forward_hook"] is True
+    layer.register_forward_hook(hook)
+    x = torch.randn(19, 8)
+    expected = x @ layer.weight.T + ((x @ down.T) @ up.T) * 0.25 + bias * 0.5
+    torch.testing.assert_close(torch.cat([layer(chunk) for chunk in x.split([1, 13, 5])]), expected)
