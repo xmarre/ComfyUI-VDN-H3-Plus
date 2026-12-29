@@ -161,3 +161,32 @@ def test_rank_workspace_reuse_and_memory_pressure(monkeypatch, dtype, failure, b
             assert ("down", 1) in calls
     finally:
         handle.remove()
+
+
+@pytest.mark.parametrize("enabled,observer", [(False, False), (True, False), (True, True)])
+def test_chunk_direct_requires_opt_in_and_exclusive_output(monkeypatch, enabled, observer):
+    monkeypatch.setattr(apply, "_DIRECT_CHUNKS", enabled)
+    monkeypatch.setattr(apply, "_DIRECT_MIN_BYTES", 128)
+    layer = nn.Linear(8, 12, bias=False)
+    x = torch.randn(25, 8)
+    down, up = torch.randn(3, 8), torch.randn(12, 3)
+    plan = apply._PostForwardLoRA(((down, up, 1.0),))
+    original = layer(x).detach()
+    retained = []
+    if observer:
+        layer.register_forward_hook(lambda m, args, out: retained.append(out))
+    layer.register_forward_hook(plan)
+    calls = []
+    addmm = torch.addmm
+
+    def track(*args, **kwargs):
+        calls.append(kwargs.get("out") is args[0])
+        return addmm(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "addmm", track)
+    with torch.no_grad():
+        actual = layer(x)
+    torch.testing.assert_close(actual, original + F.linear(F.linear(x, down), up))
+    assert calls == ([True] if enabled and not observer else [])
+    if observer:
+        assert torch.equal(retained[0], original)

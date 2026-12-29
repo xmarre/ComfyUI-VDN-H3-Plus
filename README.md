@@ -333,3 +333,7 @@ model eviction and fails closed rather than silently risking OOM.
 Completion before VAE, outer completion, and error unwinding **still trim**.
 This preserves live memory lifetime and numerical semantics. Runtime speed and
 peak VRAM must still be established by matched RTX PRO 6000 A/B runs.
+
+### Optional chunked projection accumulation
+
+Set `VDN_DIRECT_CHUNKS=1` before startup to allow direct LoRA accumulation on private, bias-free 2D projection results from 32 through 256 MiB. This includes common sparse QKV slices. The default retains separate delta rounding in this size range. Fused accumulation can change low-precision rounding and sampled output. Other observers, gradients and unsupported layouts retain the functional path. No model conversion is needed.

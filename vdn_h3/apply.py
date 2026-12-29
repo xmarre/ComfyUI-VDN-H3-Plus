@@ -33,6 +33,7 @@ weight/bias terms also remain ordinary Comfy patches.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import weakref
 from collections import defaultdict
@@ -213,6 +214,9 @@ _POST_FORWARD_DELTA_TILE_BYTES = 256 * 1024 * 1024
 # This removes the large LoRA residual and the repeated up-projection tiles.
 # Keep the proven bounded-tile path for unavailable rank workspaces.
 _POST_FORWARD_DIRECT_GEMM = True
+# A fused accumulator can round differently from a separately rounded BF16 delta.
+_DIRECT_CHUNKS = os.environ.get("VDN_DIRECT_CHUNKS") == "1"
+_DIRECT_MIN_BYTES = 32 << 20
 
 
 @lru_cache(maxsize=1)
@@ -345,7 +349,11 @@ def _try_add_bounded_post_forward_lora(
     if token_rows <= 1:
         return False
     row_bytes = output.numel() // token_rows * output.element_size()
-    if row_bytes <= 0 or row_bytes * token_rows <= _POST_FORWARD_DELTA_TILE_BYTES:
+    small = row_bytes * token_rows <= _POST_FORWARD_DELTA_TILE_BYTES
+    if row_bytes <= 0 or (small and not (
+        _DIRECT_CHUNKS and _POST_FORWARD_DIRECT_GEMM and output.ndim == 2
+        and bias is None and row_bytes * token_rows >= _DIRECT_MIN_BYTES
+    )):
         return False
 
     rows_per_tile = max(1, _POST_FORWARD_DELTA_TILE_BYTES // row_bytes)
@@ -375,6 +383,9 @@ def _try_add_bounded_post_forward_lora(
             if bias is not None:
                 output.add_(bias)
             return "direct_addmm"
+
+    if small:
+        return False
 
     position = 0
     while position < token_rows:
@@ -524,7 +535,9 @@ class _PostForwardLoRA:
     def _apply(self, module, x, output):
         down, up, bias = self._weights_for(x)
         large = output.numel() * output.element_size() > _POST_FORWARD_DELTA_TILE_BYTES
-        owned = down is not None and large and _owns_post_forward_output(module, self)
+        chunk = (_DIRECT_CHUNKS and output.ndim == 2 and bias is None
+                 and output.numel() * output.element_size() >= _DIRECT_MIN_BYTES)
+        owned = down is not None and (large or chunk) and _owns_post_forward_output(module, self)
         if down is not None and large and not owned and not self._bounded_fallback_reported:
             _log.info(
                 "[vdn] bounded post-forward LoRA unavailable: output ownership "
