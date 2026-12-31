@@ -7,6 +7,7 @@ import copy
 import logging
 import time
 import uuid
+from time import monotonic
 
 import torch
 import torch.nn.functional as F
@@ -22,7 +23,7 @@ from comfy.patcher_extension import WrappersMP
 from vdn_h3.query_positions import native_plan_summary
 from vdn_h3.softmax_provider import QKV_PROJECTION_KEY
 from vdn_h3.policy import RETAINED_SAMPLING_HEADROOM_BYTES
-from vdn_h3 import compiler_guard
+from vdn_h3 import compiler_guard, device_pressure
 from vdn_h3.runtime import RuntimeBufferOwner
 from vdn_h3.spec import resolve_branch_weights
 from vdn_h3.window import VDNLayout, full_coverage, window_bounds
@@ -37,7 +38,7 @@ VDN_EXTERNAL_SEQUENCE_MODE = "dense_gate_no_linear"
 
 FLOW_STAGE_KEY = "h3_flow_stage"
 FLOW_PARTITIONED_PROGRESSIVE_KEY = "h3_flow_partitioned_progressive_v1"
-SAMPLING_ADMISSION_POLICY = "bounded_headroom_v3"
+SAMPLING_ADMISSION_POLICY = "bounded_headroom_v4"
 
 
 def _once(key, message):
@@ -460,11 +461,11 @@ def make_vdn_forward(attn, state, block_index):
     return vdn_forward
 
 
-def _cuda_allocator_snapshot():
+def _cuda_allocator_snapshot(device=None):
     if not torch.cuda.is_available():
         return None
     try:
-        device = torch.device(comfy.model_management.get_torch_device())
+        device = torch.device(device or comfy.model_management.get_torch_device())
         if device.type != "cuda":
             return None
         return {
@@ -502,7 +503,7 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
             keep_loaded.append(loaded)
             kept_resident_h3 += int(model.is_clone(resident))
 
-    before_allocator = _cuda_allocator_snapshot()
+    before_allocator = _cuda_allocator_snapshot(device)
     free_before = comfy.model_management.get_free_memory(device)
     free_after = free_before
     reclaimed_scratch = None
@@ -521,6 +522,8 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
             # target remains unmet (e.g. pending-stream frees).
             free_after = comfy.model_management.get_free_memory(device)
             if free_after < required:
+                if device_pressure.tracing() and device_pressure.enabled():
+                    _log.info("[vdn] pre-trim stage=%s device_memory=%s", stage, device_pressure.snapshot(device))
                 comfy.model_management.soft_empty_cache()
                 scratch_cache_trimmed = True
                 free_after = comfy.model_management.get_free_memory(device)
@@ -546,14 +549,24 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
             if stop:
                 break
     eviction_elapsed_ms = (time.perf_counter() - eviction_started) * 1000.0
-    after_allocator = _cuda_allocator_snapshot()
+    pressure = None
+    pressure_started = monotonic()
+    if free_after >= required:
+        pressure = device_pressure.protect_workspace(
+            device, keep_loaded, required - RETAINED_SAMPLING_HEADROOM_BYTES,
+            runtime, reclaimed_scratch is not None,
+        )
+        if pressure.get("moved") is not None:
+            free_after = comfy.model_management.get_free_memory(device)
+    pressure_elapsed_ms = (monotonic() - pressure_started) * 1000.0
+    after_allocator = _cuda_allocator_snapshot(device)
     _log.info(
         "[vdn] sampling admission policy=%s stage=%s unloaded=%d "
         "kept_resident_h3=%d kept_required=%d eviction_elapsed_ms=%.3f "
         "required_mib=%.3f free_before_mib=%.3f free_after_mib=%.3f "
         "eviction_requested=%s eviction_passes=%d target_met=%s unloaded_models=%s "
         "scratch_reclaim=%s reclaim_elapsed_ms=%.3f scratch_cache_trimmed=%s "
-        "allocator_before=%s allocator_after=%s",
+        "allocator_before=%s allocator_after=%s estimate_bytes=%s inference_bytes=%s physical_ms=%.3f physical=%s",
         SAMPLING_ADMISSION_POLICY,
         stage,
         len(unloaded),
@@ -571,7 +584,7 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
         reclaim_elapsed_ms,
         scratch_cache_trimmed,
         before_allocator,
-        after_allocator,
+        after_allocator, memory_required, inference_memory, pressure_elapsed_ms, pressure,
     )
     if free_after < required:
         raise torch.cuda.OutOfMemoryError(
