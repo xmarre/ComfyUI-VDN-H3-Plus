@@ -522,7 +522,7 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
             # target remains unmet (e.g. pending-stream frees).
             free_after = comfy.model_management.get_free_memory(device)
             if free_after < required:
-                if device_pressure.tracing():
+                if device_pressure.tracing() and device_pressure.enabled():
                     _log.info("[vdn] pre-trim stage=%s device_memory=%s", stage, device_pressure.snapshot(device))
                 comfy.model_management.soft_empty_cache()
                 scratch_cache_trimmed = True

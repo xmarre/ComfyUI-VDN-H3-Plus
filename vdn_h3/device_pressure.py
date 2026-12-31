@@ -11,6 +11,10 @@ import torch
 import comfy.model_management as mm
 
 
+def enabled():
+    return os.environ.get("VDN_PHYSICAL_ADMISSION") != "0"
+
+
 def tracing():
     return os.environ.get("H3_LIFECYCLE_TRACE", "").strip().lower() not in ("", "0", "false", "off", "no")
 
@@ -23,7 +27,7 @@ def _nvml_memory(device):
     # CUDA ordinals can be filtered or reordered. Never substitute an ordinal
     # or the parent of a MIG partition when the CUDA UUID cannot be resolved.
     raw = str(torch.cuda.get_device_properties(device).uuid)
-    identifier = ("GPU-" + str(uuid.UUID(raw.removeprefix("GPU-")))).encode("ascii")
+    identifier = ("GPU-" + str(uuid.UUID(raw.lower().removeprefix("gpu-")))).encode("ascii")
     for path in ("libnvidia-ml.so.1", "/usr/lib/wsl/lib/libnvidia-ml.so.1", "nvml.dll"):
         try:
             lib = ctypes.CDLL(path)
@@ -62,16 +66,23 @@ def snapshot(device):
         reserved = stats["reserved_bytes.all.current"]
         active = stats["active_bytes.all.current"]
         allocated = stats["allocated_bytes.all.current"]
-        split = stats["inactive_split_bytes.all.current"]
+        # The async allocator does not expose reliable split-block accounting.
+        # Avoid crediting capacity that may be inaccessible to this stream.
+        split = stats["inactive_split_bytes.all.current"] if backend == "native" else 0
         # A parent device or an incompatible memory domain is not a useful
         # pressure signal. Allow for driver-reserved framebuffer space.
         if (not 0 <= free <= total or abs(total - info.total) > total // 20
                 or not 0 <= allocated <= active <= reserved <= total
                 or not 0 <= split <= reserved - active or info.used < active):
             return None
+        reusable = 0
+        if backend == "native":
+            private = stats.get("reserved_bytes_by_private_pools", {})
+            private_bytes = sum(pool["all"]["current"] for pool in private.values())
+            reusable = max(0, min(reserved, info.used) - active - split - private_bytes)
         return dict(t_ns=time.perf_counter_ns(), backend=backend, nvml_free=info.free, nvml_total=info.total, cuda_free=free,
                     cuda_total=total, allocated=allocated, active=active,
-                    reserved=reserved, split=split, reusable=max(0, min(reserved, info.used) - active - split))
+                    reserved=reserved, split=split, reusable=reusable)
     except Exception:
         # NVML, UUID, and allocator statistics are optional on older builds.
         return None
@@ -82,9 +93,13 @@ def _available(sample):
 
 
 def _encoder(device, protected):
-    for entry in tuple(mm.current_loaded_models):
+    entries = tuple(mm.current_loaded_models)
+    busy = [entry.model for entry in (*protected, *entries)
+            if (getattr(entry, "currently_used", True) or any(entry is p for p in protected))
+            and entry.model is not None]
+    for entry in entries:
         patcher = entry.model
-        if (patcher is None or entry.device != device or entry in protected
+        if (patcher is None or entry.device != device or any(entry is p for p in protected)
                 or getattr(entry, "currently_used", True) or entry.is_dead()):
             continue
         cls = type(patcher.model)
@@ -92,13 +107,29 @@ def _encoder(device, protected):
                 and cls.__name__ == "MiniMaxH3TEModel_"
                 and getattr(patcher.offload_device, "type", None) == "cpu"
                 and callable(getattr(patcher, "is_dynamic", None)) and not patcher.is_dynamic()):
+            if any(other is patcher or other.model is patcher.model
+                   or patcher.is_clone(other) or other.is_clone(patcher) for other in busy):
+                continue
             return patcher
     return None
 
 
+def _offload_budget(encoder, resident, host):
+    # Core unloads complete modules and may grow its transfer buffer while
+    # satisfying the request. Bound both costs before touching the encoder.
+    if encoder.patches or encoder.backup:
+        return 0
+    modules = encoder._load_list()
+    largest = max((size for _, size, *_ in modules), default=0)
+    staging = max((cost for cost, *_ in modules), default=0) + mm.NUM_STREAMS * largest
+    current = encoder.model.model_offload_buffer_memory
+    margin = max(mm.minimum_inference_memory(), current)
+    return min(resident, host) - margin - largest - max(0, staging - current)
+
+
 def protect_workspace(device, protected, workspace, runtime, already_reclaimed):
     """Best-effort physical margin. Keep Core's independent allocator admission mandatory."""
-    if os.environ.get("VDN_PHYSICAL_ADMISSION") == "0":
+    if not enabled():
         return {"status": "disabled"}
     before = snapshot(device)
     if before is None:
@@ -133,8 +164,10 @@ def protect_workspace(device, protected, workspace, runtime, already_reclaimed):
     result.update(host_available=host, encoder_before=resident)
     # Leave room for module rounding and offload staging. A finite partial
     # unload cannot fall through LoadedModel.model_unload to full detach.
-    margin = max(mm.minimum_inference_memory(), getattr(encoder.model, "model_offload_buffer_memory", 0))
-    request = min(deficit, resident - margin, host - margin)
+    try:
+        request = min(deficit, _offload_budget(encoder, resident, host))
+    except (AttributeError, TypeError, ValueError):
+        return dict(result, status="unknown_module_budget")
     if request <= 0:
         result["status"] = "limited"
         return result
@@ -142,7 +175,12 @@ def protect_workspace(device, protected, workspace, runtime, already_reclaimed):
     if _encoder(device, protected) is not encoder or encoder.loaded_size() != resident:
         result["status"] = "changed"
         return result
-    moved = encoder.partially_unload(encoder.offload_device, request)
+    try:
+        moved = encoder.partially_unload(encoder.offload_device, request)
+    except Exception as exc:
+        # Core can fail after moving individual modules but before committing
+        # its loaded byte count. Force a fresh load at the next use in that case.
+        return dict(result, requested=request, status="offload_error", error=type(exc).__name__)
     after = snapshot(device)
     result.update(requested=request, moved=moved, encoder_after=encoder.loaded_size(),
                   after=after, status="recovered" if after and _available(after) >= workspace
