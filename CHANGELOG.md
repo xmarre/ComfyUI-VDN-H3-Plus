@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Check device-wide workspace for retained CUDA sampling. A confirmed shortfall can trigger one partial offload of an idle H3 text encoder.
+- Keep bounded accumulation of large VDN LoRA residuals on layers that also run Core runtime bypass adapters.
 
 ## v1.5.11 — 2026-10-21
 
