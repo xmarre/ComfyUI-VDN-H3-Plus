@@ -60,7 +60,7 @@ buffers use the original delegate path.
 
 ## Receipts
 
-At custom-node import, `sampling admission source policy=bounded_headroom_v3`
+At custom-node import, `sampling admission source policy=bounded_headroom_v4`
 reports the loaded `vdn_h3.hybrid` module path and the importing package path.
 These are loaded-module paths, not a Git revision or a hash of files on disk.
 If another package imported an older `vdn_h3` first, `policy=unversioned` and
@@ -72,7 +72,7 @@ the installation and sampling receipts provide that separate evidence.
 
 The `sampling preparation` receipt reports `prepare_elapsed_ms` and `success`
 for delegated Core/wrapper preparation. Successful retained CUDA preparation
-then emits `sampling admission policy=bounded_headroom_v3`, including the stage,
+then emits `sampling admission policy=bounded_headroom_v4`, including the stage,
 requested and available MiB, whether eviction was requested, protected counts,
 full-unload names/count, `eviction_passes`, `target_met`, `scratch_reclaim`,
  `reclaim_elapsed_ms`, `scratch_cache_trimmed` and `eviction_elapsed_ms`.
@@ -122,4 +122,4 @@ The startup source receipt can be checked before queuing a generation. If it is
 missing or unversioned, or points at another package, keep the Patcher Update
 operation log and startup log for source diagnosis. A full sampling run is not
 needed merely to establish import provenance. Successful retained CUDA sampling
-must still publish `sampling admission policy=bounded_headroom_v3`.
+must still publish `sampling admission policy=bounded_headroom_v4`.

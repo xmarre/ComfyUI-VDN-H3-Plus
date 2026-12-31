@@ -325,7 +325,7 @@ calling Core's globally synchronizing `soft_empty_cache()` in the middle of
 a single progressive GPU generation. Cached inactive PyTorch allocations count
 as free in Core's memory accounting and can be reused by the target-grid high
 stage. The scratch-reclaim-first post-preparation admission policy
-(`bounded_headroom_v3`) now rechecks Core's free/reclaimable-memory estimate
+(`bounded_headroom_v4`) now rechecks Core's free/reclaimable-memory estimate
 immediately after idle-pool release. A successful release that meets the target
 avoids the globally synchronizing allocator trim. If the target remains unmet,
 admission still trims, reconciles the remaining deficit through Core's finite

@@ -24,7 +24,7 @@ def _model(device="cuda"):
 
 @pytest.fixture
 def budget(monkeypatch):
-    monkeypatch.setattr(hybrid, "_cuda_allocator_snapshot", lambda: None)
+    monkeypatch.setattr(hybrid, "_cuda_allocator_snapshot", lambda device=None: None)
     monkeypatch.setattr(management, "current_loaded_models", [])
     monkeypatch.setattr(management, "minimum_inference_memory", lambda: GIB)
     monkeypatch.setattr(management, "extra_reserved_memory", lambda: GIB // 4)
@@ -58,7 +58,7 @@ def test_sufficient_headroom_preserves_unrelated_models(monkeypatch, caplog, bud
     assert wrapped(executor, model, (1, 1, 1), conds) is prepared
     assert len(calls) == 1
     assert management.current_loaded_models is loaded
-    assert "policy=bounded_headroom_v3" in caplog.text
+    assert "policy=bounded_headroom_v4" in caplog.text
     assert "eviction_requested=False" in caplog.text
     assert caplog.text.index("sampling preparation") < caplog.text.index("sampling admission")
 
