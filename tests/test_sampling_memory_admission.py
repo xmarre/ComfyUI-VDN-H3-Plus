@@ -449,7 +449,7 @@ def test_device_deficit_after_successful_trim(monkeypatch, budget):
     monkeypatch.setattr(management, "soft_empty_cache", lambda: calls.append("trim"))
     monkeypatch.setattr(management, "free_memory", lambda *a, **k: pytest.fail("general eviction"))
     def pressure(device, keep, workspace, owner, reclaimed):
-        assert workspace == budget - 10 * GIB and owner is runtime and reclaimed
+        assert workspace == budget and owner is runtime and reclaimed
         calls.append("device")
         return {"moved": GIB}
     monkeypatch.setattr(hybrid.device_pressure, "protect_workspace", pressure)

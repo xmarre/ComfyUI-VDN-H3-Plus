@@ -273,3 +273,20 @@ def test_interrupted_core_offload_leaves_a_loadable_encoder(monkeypatch, core_en
     assert all(layer.comfy_patched_weights for layer in core_encoder.model.layers)
     for actual, reference in zip(core_encoder.model(x), expected):
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+
+def test_retained_target_when_allocator_and_device_disagree(monkeypatch, encoder):
+    from vdn_h3 import hybrid
+
+    workspace = 15676168400
+    target = workspace + hybrid.RETAINED_SAMPLING_HEADROOM_BYTES
+    nvml, cuda, reusable = 20002992128, 21619994624, 4886271040
+    assert workspace < nvml + reusable < target < cuda + reusable
+    encoder.free = nvml
+    monkeypatch.setattr(dp, "snapshot", lambda dev: dict(
+        nvml_free=encoder.free, cuda_free=cuda, reusable=reusable + encoder.cached))
+    result = dp.protect_workspace(GPU, (), target, None, False)
+    assert result["status"] == "recovered"
+    assert encoder.moves == [target - nvml - reusable]
+    assert dp.protect_workspace(GPU, (), target, None, False)["status"] == "sufficient"
+    assert encoder.trims == 1

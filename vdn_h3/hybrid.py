@@ -553,7 +553,9 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
     pressure_started = monotonic()
     if free_after >= required:
         pressure = device_pressure.protect_workspace(
-            device, keep_loaded, required - RETAINED_SAMPLING_HEADROOM_BYTES,
+            # Both views must budget the same retained sampler. The physical
+            # check already credits reusable bytes once on the supply side.
+            device, keep_loaded, required,
             runtime, reclaimed_scratch is not None,
         )
         if pressure.get("moved") is not None:

@@ -60,12 +60,13 @@ buffers use the original delegate path.
 
 ## Device-wide workspace check
 
-After the allocator target passes, retained CUDA sampling also checks the Core
-workspace (including its reserve) against UUID-matched NVML free bytes plus
-reusable allocator capacity. This is a separate pressure estimate. CUDA free
-bytes never enter that sum. The retained-buffer allowance remains part of the
-allocator test only. NVML cannot establish a process residency budget or
-guarantee that a later allocation will fit.
+After the allocator target passes, retained CUDA sampling compares the same
+target, including the 10 GiB retained allowance, with UUID-matched NVML free
+bytes plus reusable allocator capacity. Each check independently compares
+supply with demand. CUDA free bytes never enter the NVML sum. Subtracting the
+allowance from just the physical target can hide a shortfall when the driver
+reports more free memory than is physically available. NVML cannot establish
+a process residency budget or guarantee that a later allocation will fit.
 
 The native allocator credit excludes active and inactive split bytes.
 With cudaMallocAsync the driver pool reports reserved and used bytes. Its
