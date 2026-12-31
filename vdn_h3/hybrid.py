@@ -558,7 +558,7 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
             device, keep_loaded, required,
             runtime, reclaimed_scratch is not None,
         )
-        if pressure.get("moved") is not None:
+        if pressure.get("moved") is not None or "after_pool_trim" in pressure:
             free_after = comfy.model_management.get_free_memory(device)
     pressure_elapsed_ms = (monotonic() - pressure_started) * 1000.0
     after_allocator = _cuda_allocator_snapshot(device)

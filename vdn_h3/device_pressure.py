@@ -85,6 +85,11 @@ def snapshot(device):
 
 
 def _available(sample):
+    # cudaMallocAsync reports pool slack, not how much of a future sequence
+    # of large allocations can actually reuse it across streams. Count that
+    # slack in Core admission only. NVML sees it once the driver releases it.
+    if sample.get("backend") == "cudaMallocAsync":
+        return sample["nvml_free"]
     return sample["nvml_free"] + sample["reusable"]
 
 
@@ -129,7 +134,9 @@ def protect_workspace(device, protected, workspace, runtime, already_reclaimed):
     before = snapshot(device)
     if before is None:
         return {"status": "unavailable"}
-    result = dict(before=before, workspace=workspace, status="sufficient")
+    result = dict(before=before, workspace=workspace, status="sufficient",
+                  available_before=_available(before),
+                  supply="nvml_only" if before.get("backend") == "cudaMallocAsync" else "nvml_plus_reusable")
     if _available(before) >= workspace:
         return result
     if runtime is not None and not already_reclaimed:
@@ -146,6 +153,21 @@ def protect_workspace(device, protected, workspace, runtime, already_reclaimed):
     deficit = workspace - _available(current)
     if deficit <= 0:
         return result
+    # On a warm sampler the idle pool can cover the entire gap. Give it
+    # one chance to return those bytes before moving any encoder weights.
+    # Otherwise combine the pool trim with the bounded encoder move below.
+    if current.get("backend") == "cudaMallocAsync" and current["reusable"] >= deficit:
+        mm.soft_empty_cache()
+        current = snapshot(device)
+        result["after_pool_trim"] = current
+        if current is None or current.get("backend") != "cudaMallocAsync":
+            result["status"] = "unavailable"
+            return result
+        deficit = workspace - _available(current)
+        if deficit <= 0:
+            result["status"] = "pool_recovered"
+            return result
+    result["deficit"] = deficit
     encoder = _encoder(device, protected)
     if encoder is None:
         result["status"] = "no_idle_encoder"

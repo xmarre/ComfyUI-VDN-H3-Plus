@@ -67,7 +67,7 @@ def test_accounting(monkeypatch, backend):
     stats = {"reserved_bytes.all.current": 45 * G, "allocated_bytes.all.current": 40 * G,
              "active_bytes.all.current": 42 * G, "inactive_split_bytes.all.current": G}
     monkeypatch.setattr(torch.cuda, "memory_stats", lambda dev: stats)
-    assert dp._available(dp.snapshot(GPU)) == 25 * G
+    assert dp._available(dp.snapshot(GPU)) == (23 if backend == "cudaMallocAsync" else 25) * G
     info.total = 120 * G
     assert dp.snapshot(GPU) is None
     info.total = 96 * G
@@ -290,3 +290,27 @@ def test_retained_target_when_allocator_and_device_disagree(monkeypatch, encoder
     assert encoder.moves == [target - nvml - reusable]
     assert dp.protect_workspace(GPU, (), target, None, False)["status"] == "sufficient"
     assert encoder.trims == 1
+
+
+def test_async_requires_driver_headroom_after_encoder_move(monkeypatch, encoder):
+    target = 26413586640
+    encoder.free = 19980509184
+    idle = 5115874408
+    monkeypatch.setattr(dp, "snapshot", lambda dev: dict(
+        backend="cudaMallocAsync", nvml_free=encoder.free, reusable=idle + encoder.cached))
+    result = dp.protect_workspace(GPU, (), target, None, False)
+    assert encoder.moves == [6433077456] and encoder.trims == 1
+    assert result["supply"] == "nvml_only" and result["status"] == "recovered"
+    assert dp._available(dict(backend="cudaMallocAsync", nvml_free=23805714432,
+                              reusable=2798226392)) < target
+
+
+@pytest.mark.parametrize("release", [True, False])
+def test_warm_async_pool_must_return_capacity_before_credit(monkeypatch, encoder, release):
+    encoder.cached = 10*G if release else 0
+    monkeypatch.setattr(dp, "snapshot", lambda dev: dict(
+        backend="cudaMallocAsync", nvml_free=encoder.free, reusable=10*G))
+    result = check()
+    assert result["status"] == ("pool_recovered" if release else "recovered")
+    assert encoder.moves == ([] if release else [7*G])
+    assert encoder.trims == (1 if release else 2)
