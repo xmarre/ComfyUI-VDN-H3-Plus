@@ -330,7 +330,7 @@ immediately after idle-pool release. A successful release that meets the target
 avoids the globally synchronizing allocator trim. If the target remains unmet,
 admission still trims, reconciles the remaining deficit through Core's finite
 model eviction and fails closed rather than silently risking OOM.
-The [device-wide check](docs/SAMPLING_MEMORY_ADMISSION.md#device-wide-workspace-check) can also partially offload an idle H3 text encoder on verified NVML pressure.
+The [device-wide check](docs/SAMPLING_MEMORY_ADMISSION.md#device-wide-workspace-check) adds active Spectrum VRAM history capacity to the retained allocator target and can partially offload an idle H3 text encoder on verified NVML pressure. With `cudaMallocAsync`, this check uses physical free bytes without credit for idle pool capacity.
 Completion before VAE, outer completion, and error unwinding **still trim**.
 This preserves live memory lifetime and numerical semantics. Runtime speed and
 peak VRAM must still be established by matched RTX PRO 6000 A/B runs.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Include retained scratch headroom in the device-wide workspace check and add the configured Spectrum VRAM history capacity to the physical target for packed H3 sampling. With cudaMallocAsync, require driver-visible capacity for physical admission.
+
 - Check device-wide workspace for retained CUDA sampling. A confirmed shortfall can trigger one partial offload of an idle H3 text encoder.
 
 ## v1.5.11 — 2026-10-21
