@@ -5,6 +5,7 @@ import collections
 import contextvars
 import copy
 import logging
+import math
 import time
 import uuid
 from time import monotonic
@@ -476,7 +477,44 @@ def _cuda_allocator_snapshot(device=None):
         return None
 
 
-def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_models, device, stage, *, runtime=None):
+_sampling_shapes = contextvars.ContextVar("vdn_sampling_shapes", default=None)
+
+
+def _history_bytes(model, noise_shape, options, stage):
+    """Estimate one Spectrum history ring from this sampler's packed H3 latents."""
+    binding = options.get("spectrum_h3_binding") if isinstance(options, dict) else None
+    config = getattr(getattr(binding, "runtime", None), "config", None)
+    if (stage == "probe" or not getattr(config, "enabled", False)
+            or getattr(config, "history_storage", None) != "vram"):
+        return 0
+    slots = getattr(config, "max_history", None)
+    net = getattr(model.model, "diffusion_model", None)
+    if (type(slots) is not int or slots <= 0 or len(noise_shape) != 3
+            or tuple(noise_shape[:2]) != (1, 1)
+            or getattr(net, "patch_size", None) != (1, 2, 2)):
+        return 0
+    width = getattr(net, "hidden_size", None)
+    video = getattr(net, "latents_dim", None)
+    audio = getattr(net, "audio_latents_dim", None)
+    dtype = model.model_dtype()
+    if (not all(type(n) is int and n > 0 for n in (width, video, audio))
+            or dtype not in (torch.float16, torch.bfloat16, torch.float32)):
+        return 0
+    # Flow can resize the noise inside an outer wrapper. In that case use
+    # the current packed length and the largest per-token input width.
+    length = noise_shape[2]
+    stride = max(video * 4, audio)
+    rows = (length + stride - 1) // stride
+    shapes = _sampling_shapes.get()
+    if shapes is not None:
+        v, a = shapes
+        if (v[:2] == (1, video) and a[:2] == (1, audio)
+                and math.prod(v) + math.prod(a) == length):
+            rows = v[2] * ((v[3] + 1) // 2) * ((v[4] + 1) // 2) + a[2] * a[3]
+    return rows * width * dtype.itemsize * slots
+
+
+def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_models, device, stage, *, runtime=None, history_bytes=0):
     # Core has now reconciled clones/patches and loaded conditioning, nested
     # and hook-provided models. Reserve scratch without evicting that set.
     memory_required, _minimum = comfy.sampler_helpers.estimate_memory(
@@ -553,11 +591,12 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
     pressure_started = monotonic()
     if free_after >= required:
         pressure = device_pressure.protect_workspace(
-            # Both views budget the same retained sampler. The physical
-            # check accounts for the allocator backend separately.
-            device, keep_loaded, required,
+            # History grows across evaluations. Its capacity is advisory
+            # because the actual/forecast schedule can leave slots unused.
+            device, keep_loaded, required + history_bytes,
             runtime, reclaimed_scratch is not None,
         )
+        pressure["history_bytes"] = history_bytes
         if pressure.get("moved") is not None or "after_pool_trim" in pressure:
             free_after = comfy.model_management.get_free_memory(device)
     pressure_elapsed_ms = (monotonic() - pressure_started) * 1000.0
@@ -658,6 +697,7 @@ def make_prepare_sampling_memory_wrapper(state):
             _reserve_prepared_sampling_memory(
                 model, noise_shape, prepared_conds, additional_models, device, stage,
                 runtime=getattr(state, "runtime", None),
+                history_bytes=_history_bytes(model, noise_shape, model_options, stage),
             )
         except BaseException:
             # Core has not returned this prepared set to the sampler's cleanup
@@ -697,6 +737,14 @@ def make_outer_release_wrapper(state):
             else None
         )
         stage = transformer.get(FLOW_STAGE_KEY) if isinstance(transformer, dict) else None
+        shapes = kwargs.get("latent_shapes", args[8] if len(args) > 8 else None)
+        packed = None
+        if (isinstance(shapes, (list, tuple)) and len(shapes) == 2
+                and all(isinstance(s, (list, tuple)) and len(s) == n
+                        and all(type(d) is int and d > 0 for d in s)
+                        for s, n in zip(shapes, (5, 4)))):
+            packed = tuple(map(tuple, shapes))
+        token = _sampling_shapes.set(packed)
         error = None
         try:
             return executor(*args, **kwargs)
@@ -704,6 +752,7 @@ def make_outer_release_wrapper(state):
             error = exc
             raise
         finally:
+            _sampling_shapes.reset(token)
             release = bool(
                 state.retain_buffers
                 and progressive
