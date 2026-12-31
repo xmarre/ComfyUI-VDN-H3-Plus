@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Include retained scratch headroom in the device-wide workspace check so that allocator and physical admission compare the same demand. With cudaMallocAsync, require driver-visible capacity for physical admission.
+
 - Check device-wide workspace for retained CUDA sampling. A confirmed shortfall can trigger one partial offload of an idle H3 text encoder.
 
 ## v1.5.11 — 2026-10-21

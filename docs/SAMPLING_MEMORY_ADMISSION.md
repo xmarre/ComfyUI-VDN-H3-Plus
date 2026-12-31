@@ -60,16 +60,22 @@ buffers use the original delegate path.
 
 ## Device-wide workspace check
 
-After the allocator target passes, retained CUDA sampling also checks the Core
-workspace (including its reserve) against UUID-matched NVML free bytes plus
-reusable allocator capacity. This is a separate pressure estimate. CUDA free
-bytes never enter that sum. The retained-buffer allowance remains part of the
-allocator test only. NVML cannot establish a process residency budget or
-guarantee that a later allocation will fit.
+After the allocator target passes, retained CUDA sampling compares the same
+target, including the 10 GiB retained allowance, with UUID-matched NVML free
+bytes and backend-specific allocator credit. Each check independently compares
+supply with demand. CUDA free bytes never enter the NVML sum. Subtracting the
+allowance from just the physical target can hide a shortfall when the driver
+reports more free memory than is physically available. NVML cannot establish
+a process residency budget or guarantee that a later allocation will fit.
 
 The native allocator credit excludes active and inactive split bytes.
-With cudaMallocAsync the driver pool reports reserved and used bytes. Its
-idle capacity is an estimate of potential reuse, subject to stream ordering.
+With `cudaMallocAsync`, the device check uses NVML free bytes alone
+(`supply=nvml_only`). Core still counts idle pool capacity. The driver
+can expand the pool despite idle bytes when allocation sizes or stream
+dependencies change. If the pool could cover the entire confirmed deficit,
+VDN trims it once and checks actual device recovery before any encoder move.
+Otherwise the trim follows the bounded move. This conservative policy can
+increase host use and subsequent text encoding time.
 Missing UUIDs, incompatible capacities, invalid counters and unsupported
 backends leave the existing allocator policy in effect. Set
 `VDN_PHYSICAL_ADMISSION=0` to skip this supplementary check and its telemetry.
