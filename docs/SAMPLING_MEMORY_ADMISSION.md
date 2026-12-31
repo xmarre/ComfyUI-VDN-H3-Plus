@@ -58,9 +58,40 @@ Core may partially unload them. The keep list is preparation-local and retains
 no model or tensor across calls. CPU execution and execution without retained
 buffers use the original delegate path.
 
+## Device-wide workspace check
+
+After the allocator target passes, retained CUDA sampling also checks the Core
+workspace (including its reserve) against UUID-matched NVML free bytes plus
+reusable allocator capacity. This is a separate pressure estimate. CUDA free
+bytes never enter that sum. The retained-buffer allowance remains part of the
+allocator test only. NVML cannot establish a process residency budget or
+guarantee that a later allocation will fit.
+
+The native allocator credit excludes active and inactive split bytes.
+With cudaMallocAsync the driver pool reports reserved and used bytes. Its
+idle capacity is an estimate of potential reuse, subject to stream ordering.
+Missing UUIDs, incompatible capacities, invalid counters and unsupported
+backends leave the existing allocator policy in effect. Set
+`VDN_PHYSICAL_ADMISSION=0` to skip this supplementary check.
+
+On a shortfall VDN first releases any remaining idle scratch and samples again.
+One partial offload can then target a static, idle MiniMax H3 text encoder on
+the sampling device. The request respects the prepared set, CPU headroom
+and remaining encoder residency. Core moves complete modules, so the actual
+size can differ. The offload may synchronize mapped weights and can increase
+the next conditioning cost. The policy never detaches a model or retries an
+unconfirmed physical deficit. The independent Core target must still pass.
+A reported physical shortfall remains a risk even when `target_met=True`.
+
+The admission receipt includes `estimate_bytes`, `inference_bytes`,
+`physical_ms` and a physical check status with supported byte counters.
+`requested` and `moved` describe the extra partial offload, separately from
+Core eviction passes. With lifecycle tracing enabled, a pre-trim sample also
+shows which counters changed during a cache trim.
+
 ## Receipts
 
-At custom-node import, `sampling admission source policy=bounded_headroom_v3`
+At custom-node import, `sampling admission source policy=bounded_headroom_v4`
 reports the loaded `vdn_h3.hybrid` module path and the importing package path.
 These are loaded-module paths, not a Git revision or a hash of files on disk.
 If another package imported an older `vdn_h3` first, `policy=unversioned` and
@@ -72,7 +103,7 @@ the installation and sampling receipts provide that separate evidence.
 
 The `sampling preparation` receipt reports `prepare_elapsed_ms` and `success`
 for delegated Core/wrapper preparation. Successful retained CUDA preparation
-then emits `sampling admission policy=bounded_headroom_v3`, including the stage,
+then emits `sampling admission policy=bounded_headroom_v4`, including the stage,
 requested and available MiB, whether eviction was requested, protected counts,
 full-unload names/count, `eviction_passes`, `target_met`, `scratch_reclaim`,
  `reclaim_elapsed_ms`, `scratch_cache_trimmed` and `eviction_elapsed_ms`.
@@ -111,8 +142,8 @@ This local storage correction does not make admission a worst-case peak bound.
 
 ## Patcher application
 
-For this stacked draft, retain overlays #33 -> #34 -> #35 -> #36 on the existing
-tracked VDN base. Use the VDN repository card's **Update** action to rebuild the
+Apply any prerequisite overlays in dependency order before the admission
+overlay. Use the VDN repository card's **Update** action to rebuild the
 enabled overlay stack, then restart ComfyUI. Refreshing installation details,
 previewing an update or refreshing checkpoint history does not apply the stack.
 The current Patcher source fetches each enabled PR head, validates its captured
@@ -122,4 +153,4 @@ The startup source receipt can be checked before queuing a generation. If it is
 missing or unversioned, or points at another package, keep the Patcher Update
 operation log and startup log for source diagnosis. A full sampling run is not
 needed merely to establish import provenance. Successful retained CUDA sampling
-must still publish `sampling admission policy=bounded_headroom_v3`.
+must still publish `sampling admission policy=bounded_headroom_v4`.
