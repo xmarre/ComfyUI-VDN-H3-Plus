@@ -58,16 +58,56 @@ Core may partially unload them. The keep list is preparation-local and retains
 no model or tensor across calls. CPU execution and execution without retained
 buffers use the original delegate path.
 
-## Device memory tracing
+## Device-wide workspace check
 
-With `H3_LIFECYCLE_TRACE=1`, retained CUDA sampling logs UUID-matched NVML
-and allocator counters before an allocator trim and after admission when
-available. These counters are diagnostic only. The Core free-memory check
-alone controls eviction. VDN never selects a text encoder for offload.
+After the allocator target passes, retained CUDA sampling also checks the Core
+workspace (including its reserve) against UUID-matched NVML free bytes plus
+reusable allocator capacity. This is a separate pressure estimate. CUDA free
+bytes never enter that sum. The retained-buffer allowance remains part of the
+allocator test only. NVML cannot establish a process residency budget or
+guarantee that a later allocation will fit.
+
+The native allocator credit excludes active and inactive split bytes.
+With cudaMallocAsync the driver pool reports reserved and used bytes. Its
+idle capacity is an estimate of potential reuse, subject to stream ordering.
+Missing UUIDs, incompatible capacities, invalid counters and unsupported
+backends leave the existing allocator policy in effect. Set
+`VDN_PHYSICAL_ADMISSION=0` to skip this supplementary check and its telemetry.
+
+On a shortfall VDN first releases any remaining idle scratch and samples again.
+One partial offload can then target a static, idle MiniMax H3 text encoder on
+the sampling device. Patchers that share a module with a prepared or active
+entry are excluded, because moving one clone moves all of them. Core moves
+complete modules and can enlarge its transfer buffer during the move. The
+request therefore keeps the largest module and that buffer growth inside the
+CPU headroom and the remaining encoder residency. An encoder that exposes no
+module sizes is left in place.
+
+The offloaded weights first return to PyTorch's allocator. Blocks of that size
+cannot hold a larger activation, and a driver that overcommits does not make
+PyTorch release them. VDN therefore trims the allocator once after a move. The
+offload may also synchronize mapped weights and can increase the next
+conditioning cost. Core may page-lock offloaded weights within its own pinning
+limits.
+
+An error inside the offload can leave a layer split across two devices, with
+Core still reporting the original residency. VDN then detaches the encoder,
+which restores a loadable state at the cost of a complete reload, reports
+`offload_error` and continues with sampling. If detaching fails too, the error
+propagates. The policy never retries an unconfirmed physical deficit. The
+independent Core target must still pass. A reported physical shortfall remains
+a risk even when `target_met=True`.
+
+The admission receipt includes `estimate_bytes`, `inference_bytes`,
+`physical_ms` and a physical check status with supported byte counters.
+`requested` and `moved` describe the extra partial offload, separately from
+Core eviction passes. The `before` and `after` samples show whether recovered
+bytes are free on the device, reusable in the allocator or held in split blocks. With lifecycle tracing enabled, a pre-trim sample also
+shows which counters changed during a cache trim.
 
 ## Receipts
 
-At custom-node import, `sampling admission source policy=bounded_headroom_v3`
+At custom-node import, `sampling admission source policy=bounded_headroom_v4`
 reports the loaded `vdn_h3.hybrid` module path and the importing package path.
 These are loaded-module paths, not a Git revision or a hash of files on disk.
 If another package imported an older `vdn_h3` first, `policy=unversioned` and
@@ -79,7 +119,7 @@ the installation and sampling receipts provide that separate evidence.
 
 The `sampling preparation` receipt reports `prepare_elapsed_ms` and `success`
 for delegated Core/wrapper preparation. Successful retained CUDA preparation
-then emits `sampling admission policy=bounded_headroom_v3`, including the stage,
+then emits `sampling admission policy=bounded_headroom_v4`, including the stage,
 requested and available MiB, whether eviction was requested, protected counts,
 full-unload names/count, `eviction_passes`, `target_met`, `scratch_reclaim`,
  `reclaim_elapsed_ms`, `scratch_cache_trimmed` and `eviction_elapsed_ms`.
@@ -129,4 +169,4 @@ The startup source receipt can be checked before queuing a generation. If it is
 missing or unversioned, or points at another package, keep the Patcher Update
 operation log and startup log for source diagnosis. A full sampling run is not
 needed merely to establish import provenance. Successful retained CUDA sampling
-must still publish `sampling admission policy=bounded_headroom_v3`.
+must still publish `sampling admission policy=bounded_headroom_v4`.

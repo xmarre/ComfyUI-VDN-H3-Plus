@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Report device memory counters during H3 lifecycle tracing without changing model residency.
+- Check device-wide workspace for retained CUDA sampling. A confirmed shortfall can trigger one partial offload of an idle H3 text encoder.
 
 ## v1.5.11 — 2026-10-21
 
