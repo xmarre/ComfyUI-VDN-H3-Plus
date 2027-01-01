@@ -15,7 +15,8 @@ _log = logging.getLogger("comfy.vdn")
 
 
 def enabled():
-    return os.environ.get("VDN_PHYSICAL_ADMISSION") != "0"
+    # Opt-in: moving an idle encoder off the device makes the next text encoding reload it.
+    return os.environ.get("VDN_PHYSICAL_ADMISSION") == "1"
 
 
 def tracing():
@@ -130,7 +131,10 @@ def _offload_margin(encoder):
 def protect_workspace(device, protected, workspace, runtime, already_reclaimed):
     """Best-effort physical margin. Keep Core's independent allocator admission mandatory."""
     if not enabled():
-        return {"status": "disabled"}
+        result = {"status": "disabled"}
+        if tracing():
+            result.update(before=snapshot(device), workspace=workspace)
+        return result
     before = snapshot(device)
     if before is None:
         return {"status": "unavailable"}

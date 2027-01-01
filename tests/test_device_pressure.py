@@ -14,7 +14,7 @@ GPU = torch.device("cuda:1")
 
 @pytest.fixture(autouse=True)
 def enabled(monkeypatch):
-    monkeypatch.delenv("VDN_PHYSICAL_ADMISSION", raising=False)
+    monkeypatch.setenv("VDN_PHYSICAL_ADMISSION", "1")
 
 
 def test_lookup_uses_cuda_uuid_and_balances_init(monkeypatch):
@@ -341,3 +341,21 @@ def test_async_full_offload_obeys_host_budget(monkeypatch, encoder):
         backend="cudaMallocAsync", nvml_free=encoder.free, reusable=0))
     result = check()
     assert "full_offload" not in result and encoder.moves == [7 * G]
+
+
+@pytest.mark.parametrize("value", [None, "", "0"])
+@pytest.mark.parametrize("trace", [False, True])
+def test_default_keeps_every_model_and_only_reads_counters(monkeypatch, value, trace):
+    if value is None:
+        monkeypatch.delenv("VDN_PHYSICAL_ADMISSION")
+    else:
+        monkeypatch.setenv("VDN_PHYSICAL_ADMISSION", value)
+    monkeypatch.setenv("H3_LIFECYCLE_TRACE", "1" if trace else "0")
+    sample = {"nvml_free": 0}
+    monkeypatch.setattr(dp, "snapshot", lambda device: sample)
+    monkeypatch.setattr(dp, "_encoder", lambda *_: pytest.fail("encoder selected for offload"))
+    monkeypatch.setattr(dp.mm, "soft_empty_cache", lambda *_: pytest.fail("allocator trimmed"))
+    runtime = SimpleNamespace(try_release_retained=lambda: pytest.fail("scratch released"))
+    result = dp.protect_workspace(GPU, (), 35 * G, runtime, False)
+    assert result["status"] == "disabled"
+    assert result.get("before") == (sample if trace else None)
