@@ -325,11 +325,12 @@ calling Core's globally synchronizing `soft_empty_cache()` in the middle of
 a single progressive GPU generation. Cached inactive PyTorch allocations count
 as free in Core's memory accounting and can be reused by the target-grid high
 stage. The scratch-reclaim-first post-preparation admission policy
-(`bounded_headroom_v3`) now rechecks Core's free/reclaimable-memory estimate
+(`bounded_headroom_v4`) now rechecks Core's free/reclaimable-memory estimate
 immediately after idle-pool release. A successful release that meets the target
 avoids the globally synchronizing allocator trim. If the target remains unmet,
 admission still trims, reconciles the remaining deficit through Core's finite
 model eviction and fails closed rather than silently risking OOM.
+With `VDN_PHYSICAL_ADMISSION=1`, the [device-wide check](docs/SAMPLING_MEMORY_ADMISSION.md#device-wide-workspace-check) can also partially offload an idle H3 text encoder on verified NVML pressure.
 Completion before VAE, outer completion, and error unwinding **still trim**.
 This preserves live memory lifetime and numerical semantics. Runtime speed and
 peak VRAM must still be established by matched RTX PRO 6000 A/B runs.
