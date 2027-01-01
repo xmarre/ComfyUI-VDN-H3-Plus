@@ -22,7 +22,7 @@ from comfy.patcher_extension import WrappersMP
 from vdn_h3.query_positions import native_plan_summary
 from vdn_h3.softmax_provider import QKV_PROJECTION_KEY
 from vdn_h3.policy import RETAINED_SAMPLING_HEADROOM_BYTES
-from vdn_h3 import compiler_guard
+from vdn_h3 import compiler_guard, device_pressure
 from vdn_h3.runtime import RuntimeBufferOwner
 from vdn_h3.spec import resolve_branch_weights
 from vdn_h3.window import VDNLayout, full_coverage, window_bounds
@@ -460,11 +460,11 @@ def make_vdn_forward(attn, state, block_index):
     return vdn_forward
 
 
-def _cuda_allocator_snapshot():
+def _cuda_allocator_snapshot(device=None):
     if not torch.cuda.is_available():
         return None
     try:
-        device = torch.device(comfy.model_management.get_torch_device())
+        device = torch.device(device or comfy.model_management.get_torch_device())
         if device.type != "cuda":
             return None
         return {
@@ -502,7 +502,7 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
             keep_loaded.append(loaded)
             kept_resident_h3 += int(model.is_clone(resident))
 
-    before_allocator = _cuda_allocator_snapshot()
+    before_allocator = _cuda_allocator_snapshot(device)
     free_before = comfy.model_management.get_free_memory(device)
     free_after = free_before
     reclaimed_scratch = None
@@ -521,6 +521,8 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
             # target remains unmet (e.g. pending-stream frees).
             free_after = comfy.model_management.get_free_memory(device)
             if free_after < required:
+                if device_pressure.tracing():
+                    _log.info("[vdn] pre-trim stage=%s device_memory=%s", stage, device_pressure.snapshot(device))
                 comfy.model_management.soft_empty_cache()
                 scratch_cache_trimmed = True
                 free_after = comfy.model_management.get_free_memory(device)
@@ -546,7 +548,9 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
             if stop:
                 break
     eviction_elapsed_ms = (time.perf_counter() - eviction_started) * 1000.0
-    after_allocator = _cuda_allocator_snapshot()
+    after_allocator = _cuda_allocator_snapshot(device)
+    if device_pressure.tracing():
+        _log.info("[vdn] admission stage=%s device_memory=%s", stage, device_pressure.snapshot(device))
     _log.info(
         "[vdn] sampling admission policy=%s stage=%s unloaded=%d "
         "kept_resident_h3=%d kept_required=%d eviction_elapsed_ms=%.3f "

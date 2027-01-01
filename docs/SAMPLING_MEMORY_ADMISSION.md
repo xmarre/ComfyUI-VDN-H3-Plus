@@ -58,6 +58,13 @@ Core may partially unload them. The keep list is preparation-local and retains
 no model or tensor across calls. CPU execution and execution without retained
 buffers use the original delegate path.
 
+## Device memory tracing
+
+With `H3_LIFECYCLE_TRACE=1`, retained CUDA sampling logs UUID-matched NVML
+and allocator counters before an allocator trim and after admission when
+available. These counters are diagnostic only. The Core free-memory check
+alone controls eviction. VDN never selects a text encoder for offload.
+
 ## Receipts
 
 At custom-node import, `sampling admission source policy=bounded_headroom_v3`
@@ -111,8 +118,8 @@ This local storage correction does not make admission a worst-case peak bound.
 
 ## Patcher application
 
-For this stacked draft, retain overlays #33 -> #34 -> #35 -> #36 on the existing
-tracked VDN base. Use the VDN repository card's **Update** action to rebuild the
+Apply any prerequisite overlays in dependency order before the admission
+overlay. Use the VDN repository card's **Update** action to rebuild the
 enabled overlay stack, then restart ComfyUI. Refreshing installation details,
 previewing an update or refreshing checkpoint history does not apply the stack.
 The current Patcher source fetches each enabled PR head, validates its captured

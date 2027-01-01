@@ -24,7 +24,7 @@ def _model(device="cuda"):
 
 @pytest.fixture
 def budget(monkeypatch):
-    monkeypatch.setattr(hybrid, "_cuda_allocator_snapshot", lambda: None)
+    monkeypatch.setattr(hybrid, "_cuda_allocator_snapshot", lambda device=None: None)
     monkeypatch.setattr(management, "current_loaded_models", [])
     monkeypatch.setattr(management, "minimum_inference_memory", lambda: GIB)
     monkeypatch.setattr(management, "extra_reserved_memory", lambda: GIB // 4)
@@ -438,3 +438,31 @@ def test_admission_failure_cleans_prepared_execution_state(monkeypatch, budget, 
         wrapped(lambda *_args, **_kwargs: prepared, model, (1, 2, 3), conds)
     assert caught.value is failure
     assert cleaned == [True]
+
+
+@pytest.mark.parametrize("trace", ["0", "1"])
+def test_device_shortfall_does_not_change_residency(monkeypatch, budget, trace):
+    model, text = _model(), _model()
+    loaded = [management.LoadedModel(item) for item in (model, text)]
+    monkeypatch.setattr(management, "current_loaded_models", loaded.copy())
+    monkeypatch.setenv("H3_LIFECYCLE_TRACE", trace)
+    monkeypatch.setenv("VDN_PHYSICAL_ADMISSION", "1")
+    samples = []
+
+    def snapshot(device):
+        samples.append(device)
+        return {"nvml_free": 0, "backend": "cudaMallocAsync"}
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected trim or model offload")
+
+    monkeypatch.setattr(hybrid.device_pressure, "snapshot", snapshot)
+    monkeypatch.setattr(management, "get_free_memory", lambda dev: budget)
+    monkeypatch.setattr(management, "soft_empty_cache", unexpected)
+    monkeypatch.setattr(management, "free_memory", unexpected)
+    monkeypatch.setattr(text, "partially_unload", unexpected)
+    monkeypatch.setattr(loaded[1], "model_unload", unexpected)
+    device = torch.device("cuda")
+    hybrid._reserve_prepared_sampling_memory(model, (1,), {}, [], device, "high")
+    assert management.current_loaded_models == loaded
+    assert samples == ([device] if trace == "1" else [])

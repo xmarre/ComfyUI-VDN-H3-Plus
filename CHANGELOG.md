@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Report device memory counters during H3 lifecycle tracing without changing model residency.
+
 ## v1.5.11 — 2026-10-21
 
 - Merge #46: batch native frame statistics over independent frame runs to reduce transient high-grid memory use; mathematical equivalence is per frame, but GPU floating-point results are not guaranteed bitwise-identical.
