@@ -20,7 +20,7 @@ from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_atte
 from comfy.patcher_extension import WrappersMP
 
 from vdn_h3.query_positions import native_plan_summary
-from vdn_h3.softmax_provider import QKV_PROJECTION_KEY
+from vdn_h3.softmax_provider import KEY_V4, PREPROCESS_KEY, QKV_PROJECTION_KEY
 from vdn_h3.policy import RETAINED_SAMPLING_HEADROOM_BYTES
 from vdn_h3 import compiler_guard, device_pressure
 from vdn_h3.runtime import RuntimeBufferOwner
@@ -371,13 +371,20 @@ def make_vdn_forward(attn, state, block_index):
             comfy.quant_ops.ck.rms_rope_split_half_(
                 q4, k4, rope_freqs, qw, kw, epsilon=q_norm.eps, rot_dim=rot)
             q, k = q4[0], k4[0]
+            del q4, k4
         else:
             q = q_norm(q_raw)
             k = k_norm(k_raw)
-        # Native packed QKV shares one backing allocation: clone V to prevent
-        # its lifetime/transformations from keeping that packed storage alive.
-        # The bounded producer returns an independently owned V allocation.
-        if projection is None:
+        # Q and K already pin the packed projection through grouped RoPE
+        # attention. The read-only strided consumer can use V in place.
+        # Preserve independent V for foreign providers and transformations.
+        provider = transformer_options.get(KEY_V4)
+        share_v = (
+            window_active and rope_freqs is not None and state.softmax_backend == "grouped"
+            and not torch.is_grad_enabled() and transformer_options.get(PREPROCESS_KEY) is None
+            and getattr(provider, "_vdn_readonly_strided_value_v1", False) is True
+        )
+        if projection is None and not share_v:
             v = v.clone()
 
         if window_active:
@@ -432,8 +439,8 @@ def make_vdn_forward(attn, state, block_index):
             ).reshape(s, -1)
         else:
             flat = softmax_out.reshape(s, -1)
-        out = out_proj(flat.type_as(x))
         del softmax_out
+        out = out_proj(flat.type_as(x))
 
         if linear_projection is not None:
             out[layout.video_start:layout.video_end] += linear_projection

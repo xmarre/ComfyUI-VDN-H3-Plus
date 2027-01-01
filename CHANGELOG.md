@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Release native RoPE views before output projection and reuse packed V with read-only grouped providers.
+
 - Report device memory counters during H3 lifecycle tracing without changing model residency.
 
 ## v1.5.11 — 2026-10-21

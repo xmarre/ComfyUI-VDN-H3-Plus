@@ -58,6 +58,16 @@ Core may partially unload them. The keep list is preparation-local and retains
 no model or tensor across calls. CPU execution and execution without retained
 buffers use the original delegate path.
 
+## Native grouped attention
+
+Native grouped inference can share the packed value slice when RoPE keeps
+the packed query and key slices live. A v4 provider opts in with
+`_vdn_readonly_strided_value_v1 = True`. The provider must accept a strided
+value tensor with shared storage, read it synchronously and never mutate or
+retain it. A preprocessing hook disables sharing. Separate QKV producers
+continue to supply independent carriers. Temporary RoPE views are released
+before the output projection.
+
 ## Device memory tracing
 
 With `H3_LIFECYCLE_TRACE=1`, retained CUDA sampling logs UUID-matched NVML
