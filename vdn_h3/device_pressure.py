@@ -113,8 +113,8 @@ def _encoder(device, protected):
     return None
 
 
-def _offload_budget(encoder, resident, host):
-    """Largest request whose rounding cannot cross the encoder or host margin.
+def _offload_margin(encoder):
+    """Reserved space for module rounding and buffer growth.
 
     Core stops after the module that crosses the request, and adds the growth
     of its transfer buffer to the request.
@@ -124,7 +124,7 @@ def _offload_budget(encoder, resident, host):
     staged = max((cost for cost, *_ in modules), default=0) + mm.NUM_STREAMS * largest
     buffer = encoder.model.model_offload_buffer_memory
     margin = max(mm.minimum_inference_memory(), buffer)
-    return min(resident, host) - margin - largest - max(0, staged - buffer)
+    return margin + largest + max(0, staged - buffer)
 
 
 def protect_workspace(device, protected, workspace, runtime, already_reclaimed):
@@ -182,29 +182,48 @@ def protect_workspace(device, protected, workspace, runtime, already_reclaimed):
     # A finite partial unload cannot fall through LoadedModel.model_unload to
     # a full detach.
     try:
-        request = min(deficit, _offload_budget(encoder, resident, host))
+        margin = _offload_margin(encoder)
+        request = min(deficit, min(host, resident) - margin)
     except (AttributeError, TypeError, ValueError):
         result["status"] = "unknown_module_budget"
         return result
-    if request <= 0:
+    # A partial request must leave space for the transfer buffer and
+    # module rounding. If even the whole idle encoder cannot close the
+    # physical gap, Core can offload it directly without that GPU reserve.
+    full = (current.get("backend") == "cudaMallocAsync" and resident > 0
+            and deficit >= resident and host >= resident + margin)
+    if not full and request <= 0:
         result["status"] = "limited"
         return result
     # Do not act on a binding that changed while checking the host budget.
     if _encoder(device, protected) is not encoder or encoder.loaded_size() != resident:
         result["status"] = "changed"
         return result
-    result["requested"] = request
-    try:
-        moved = encoder.partially_unload(encoder.offload_device, request)
-    except Exception as exc:
-        # Core commits its residency count after the last module. An interrupted
-        # move leaves a layer split across devices that the next load would skip,
-        # so return the whole encoder to its offload device as Core does when a
-        # partial load fails. An encoder that cannot be detached is unusable.
-        _log.warning("[vdn] text encoder offload failed, detaching it: %s: %s", type(exc).__name__, exc)
-        encoder.detach()
+    if full:
+        entries = [item for item in mm.current_loaded_models if item.model is encoder]
+        if len(entries) != 1 or not callable(getattr(entries[0], "model_unload", None)):
+            result["status"] = "changed"
+            return result
+        entry = entries[0]
+        result.update(requested=resident, full_offload=True)
+        if not entry.model_unload():
+            raise RuntimeError("Core did not complete the idle encoder offload")
+        # Match Core's removal by identity. Detach callbacks can reorder entries.
+        mm.current_loaded_models[:] = [item for item in mm.current_loaded_models if item is not entry]
         moved = resident
-        result["error"] = type(exc).__name__
+    else:
+        result["requested"] = request
+        try:
+            moved = encoder.partially_unload(encoder.offload_device, request)
+        except Exception as exc:
+            # Core commits its residency count after the last module. An interrupted
+            # move leaves a layer split across devices that the next load would skip,
+            # so return the whole encoder to its offload device as Core does when a
+            # partial load fails. An encoder that cannot be detached is unusable.
+            _log.warning("[vdn] text encoder offload failed, detaching it: %s: %s", type(exc).__name__, exc)
+            encoder.detach()
+            moved = resident
+            result["error"] = type(exc).__name__
     # The weights are in PyTorch's cache now. Blocks of that size cannot serve a
     # multi-GiB activation, and a driver that overcommits does not make PyTorch
     # drop them first. Return them, or the device usage does not go down.

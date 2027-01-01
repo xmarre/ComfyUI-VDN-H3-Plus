@@ -221,7 +221,8 @@ def core_encoder(monkeypatch):
     size = patcher.loaded_size()
     monkeypatch.setattr(dp, "snapshot", lambda dev: dict(nvml_free=size - patcher.loaded_size(), reusable=0))
     yield patcher
-    entry.model_finalizer.detach()
+    if entry.model_finalizer is not None:
+        entry.model_finalizer.detach()
 
 
 def protect_core(workspace):
@@ -314,3 +315,29 @@ def test_warm_async_pool_must_return_capacity_before_credit(monkeypatch, encoder
     assert result["status"] == ("pool_recovered" if release else "recovered")
     assert encoder.moves == ([] if release else [7*G])
     assert encoder.trims == (1 if release else 2)
+
+
+def test_async_full_idle_offload_and_reload(monkeypatch, core_encoder):
+    patcher = core_encoder
+    size = patcher.loaded_size()
+    other = SimpleNamespace(model=object(), device=torch.device("cpu"), currently_used=False)
+    dp.mm.current_loaded_models.append(other)
+    monkeypatch.setattr(dp, "snapshot", lambda dev: dict(
+        backend="cudaMallocAsync", nvml_free=size - patcher.loaded_size(), reusable=0))
+    result = protect_core(2 * size)
+    assert result["full_offload"] and result["moved"] == size
+    assert result["status"] == "shortfall" and result["encoder_after"] == 0
+    assert dp.mm.current_loaded_models == [other]
+    entry = dp.mm.LoadedModel(patcher)
+    entry.model_load()
+    assert patcher.loaded_size() == size
+    entry.model_unload()
+
+
+def test_async_full_offload_obeys_host_budget(monkeypatch, encoder):
+    encoder.host = 8 * G
+    encoder.free = 5 * G
+    monkeypatch.setattr(dp, "snapshot", lambda dev: dict(
+        backend="cudaMallocAsync", nvml_free=encoder.free, reusable=0))
+    result = check()
+    assert "full_offload" not in result and encoder.moves == [7 * G]
