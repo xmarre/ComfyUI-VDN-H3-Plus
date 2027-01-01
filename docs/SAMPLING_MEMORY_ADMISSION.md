@@ -159,6 +159,17 @@ Gradient-enabled calls, tensor subclasses, differing layouts, dtype promotion,
 broadcast outputs and bias-only hooks retain out-of-place addition. Bias-only
 hooks cannot reuse the delta because that tensor belongs to the factor cache.
 Projection math, compiled factor scaling, strengths and hook order are unchanged.
+
+Large residuals accumulate directly into the output of a standard linear forward
+when no other hook, dispatch mode or wrapper can hold that output. Core runtime
+bypass adapters below the VDN hook keep this property when their combining step
+is Core's own: the result is a new tensor or the private output of the module.
+An adapter that overrides `g` or `bypass_forward`, a subclassed or patched bypass
+hook, and any other replacement of `forward` retain the functional residual,
+which needs a second output-sized tensor. The bounded path rounds once per
+accumulated element, so low-precision results can differ from the functional
+path.
+
 This local storage correction does not make admission a worst-case peak bound.
 
 ## Patcher application
