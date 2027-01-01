@@ -5,6 +5,7 @@ import collections
 import contextvars
 import copy
 import logging
+import math
 import time
 import uuid
 from time import monotonic
@@ -21,7 +22,7 @@ from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_atte
 from comfy.patcher_extension import WrappersMP
 
 from vdn_h3.query_positions import native_plan_summary
-from vdn_h3.softmax_provider import QKV_PROJECTION_KEY
+from vdn_h3.softmax_provider import KEY_V4, PREPROCESS_KEY, QKV_PROJECTION_KEY
 from vdn_h3.policy import RETAINED_SAMPLING_HEADROOM_BYTES
 from vdn_h3 import compiler_guard, device_pressure
 from vdn_h3.runtime import RuntimeBufferOwner
@@ -372,13 +373,20 @@ def make_vdn_forward(attn, state, block_index):
             comfy.quant_ops.ck.rms_rope_split_half_(
                 q4, k4, rope_freqs, qw, kw, epsilon=q_norm.eps, rot_dim=rot)
             q, k = q4[0], k4[0]
+            del q4, k4
         else:
             q = q_norm(q_raw)
             k = k_norm(k_raw)
-        # Native packed QKV shares one backing allocation: clone V to prevent
-        # its lifetime/transformations from keeping that packed storage alive.
-        # The bounded producer returns an independently owned V allocation.
-        if projection is None:
+        # Q and K already pin the packed projection through grouped RoPE
+        # attention. The read-only strided consumer can use V in place.
+        # Preserve independent V for foreign providers and transformations.
+        provider = transformer_options.get(KEY_V4)
+        share_v = (
+            window_active and rope_freqs is not None and state.softmax_backend == "grouped"
+            and not torch.is_grad_enabled() and transformer_options.get(PREPROCESS_KEY) is None
+            and getattr(provider, "_vdn_readonly_strided_value_v1", False) is True
+        )
+        if projection is None and not share_v:
             v = v.clone()
 
         if window_active:
@@ -433,8 +441,8 @@ def make_vdn_forward(attn, state, block_index):
             ).reshape(s, -1)
         else:
             flat = softmax_out.reshape(s, -1)
-        out = out_proj(flat.type_as(x))
         del softmax_out
+        out = out_proj(flat.type_as(x))
 
         if linear_projection is not None:
             out[layout.video_start:layout.video_end] += linear_projection
@@ -476,7 +484,44 @@ def _cuda_allocator_snapshot(device=None):
         return None
 
 
-def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_models, device, stage, *, runtime=None):
+_sampling_shapes = contextvars.ContextVar("vdn_sampling_shapes", default=None)
+
+
+def _history_bytes(model, noise_shape, options, stage):
+    """Estimate one Spectrum history ring from this sampler's packed H3 latents."""
+    binding = options.get("spectrum_h3_binding") if isinstance(options, dict) else None
+    config = getattr(getattr(binding, "runtime", None), "config", None)
+    if (stage == "probe" or not getattr(config, "enabled", False)
+            or getattr(config, "history_storage", None) != "vram"):
+        return 0
+    slots = getattr(config, "max_history", None)
+    net = getattr(model.model, "diffusion_model", None)
+    if (type(slots) is not int or slots <= 0 or len(noise_shape) != 3
+            or tuple(noise_shape[:2]) != (1, 1)
+            or getattr(net, "patch_size", None) != (1, 2, 2)):
+        return 0
+    width = getattr(net, "hidden_size", None)
+    video = getattr(net, "latents_dim", None)
+    audio = getattr(net, "audio_latents_dim", None)
+    dtype = getattr(model.model, "get_dtype_inference", model.model_dtype)()
+    if (not all(type(n) is int and n > 0 for n in (width, video, audio))
+            or dtype not in (torch.float16, torch.bfloat16, torch.float32)):
+        return 0
+    # Flow can resize the noise inside an outer wrapper. In that case use
+    # the current packed length and the largest per-token input width.
+    length = noise_shape[2]
+    stride = max(video * 4, audio)
+    rows = (length + stride - 1) // stride
+    shapes = _sampling_shapes.get()
+    if shapes is not None:
+        v, a = shapes
+        if (v[:2] == (1, video) and a[:2] == (1, audio)
+                and math.prod(v) + math.prod(a) == length):
+            rows = v[2] * ((v[3] + 1) // 2) * ((v[4] + 1) // 2) + a[2] * a[3]
+    return rows * width * dtype.itemsize * slots
+
+
+def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_models, device, stage, *, runtime=None, history_bytes=0):
     # Core has now reconciled clones/patches and loaded conditioning, nested
     # and hook-provided models. Reserve scratch without evicting that set.
     memory_required, _minimum = comfy.sampler_helpers.estimate_memory(
@@ -553,10 +598,13 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
     pressure_started = monotonic()
     if free_after >= required:
         pressure = device_pressure.protect_workspace(
-            device, keep_loaded, required - RETAINED_SAMPLING_HEADROOM_BYTES,
+            # History grows across evaluations. Its capacity is advisory
+            # because the actual/forecast schedule can leave slots unused.
+            device, keep_loaded, required + history_bytes,
             runtime, reclaimed_scratch is not None,
         )
-        if pressure.get("moved") is not None:
+        pressure["history_bytes"] = history_bytes
+        if pressure.get("moved") is not None or "after_pool_trim" in pressure:
             free_after = comfy.model_management.get_free_memory(device)
     pressure_elapsed_ms = (monotonic() - pressure_started) * 1000.0
     after_allocator = _cuda_allocator_snapshot(device)
@@ -656,6 +704,7 @@ def make_prepare_sampling_memory_wrapper(state):
             _reserve_prepared_sampling_memory(
                 model, noise_shape, prepared_conds, additional_models, device, stage,
                 runtime=getattr(state, "runtime", None),
+                history_bytes=_history_bytes(model, noise_shape, model_options, stage),
             )
         except BaseException:
             # Core has not returned this prepared set to the sampler's cleanup
@@ -695,6 +744,14 @@ def make_outer_release_wrapper(state):
             else None
         )
         stage = transformer.get(FLOW_STAGE_KEY) if isinstance(transformer, dict) else None
+        shapes = kwargs.get("latent_shapes", args[8] if len(args) > 8 else None)
+        packed = None
+        if (isinstance(shapes, (list, tuple)) and len(shapes) == 2
+                and all(isinstance(s, (list, tuple)) and len(s) == n
+                        and all(type(d) is int and d > 0 for d in s)
+                        for s, n in zip(shapes, (5, 4)))):
+            packed = tuple(map(tuple, shapes))
+        token = _sampling_shapes.set(packed)
         error = None
         try:
             return executor(*args, **kwargs)
@@ -702,6 +759,7 @@ def make_outer_release_wrapper(state):
             error = exc
             raise
         finally:
+            _sampling_shapes.reset(token)
             release = bool(
                 state.retain_buffers
                 and progressive
