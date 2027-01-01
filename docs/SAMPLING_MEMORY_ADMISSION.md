@@ -1,6 +1,6 @@
 # Retained sampling memory admission
 
-Retained VDN preparation reserves finite GPU scratch headroom. An unconditional
+Retained VDN preparation reserves the GPU workspace of the next sampling stage. An unconditional
 all-model purge would discard reusable text encoders and VAEs even when their
 weights and the current sampling workspace fit together. Changing conditioning
 would then require those models to be transferred again.
@@ -19,13 +19,32 @@ After successful preparation, VDN requests free memory equal to:
 ```
 max(Core minimum inference memory,
     Core sampling estimate + conditioning inference memory + Core reserved memory)
-+ 10 GiB retained sampling headroom
 ```
 
-The 10 GiB allowance is the existing automatic scratch-retention heuristic,
-shared with that policy. It is added to Core's geometry-dependent estimate;
-it is not a strict peak-memory bound. Weight loading has already completed, so
-resident model bytes are not added again to the free-memory target.
+The sampling estimate depends on resolution, length and conditioning. No fixed
+allowance is added. Once a stage of this model has completed, its measured
+workspace replaces the estimate if it is larger. Weight loading has already
+completed, so resident model bytes are not added again.
+
+## Measured workspace
+
+VDN resets the CUDA peak counters at admission and reads them after each model
+evaluation. When a stage completes, it stores the peak above the admitted
+baseline for that stage, latent shape, step count and history use. If the
+allocator pool grew, pool growth counts, because it includes fragmentation.
+
+The device-wide check uses the first available source:
+
+1. `measured`: the same stage completed before. References and text scale it.
+2. `scaled`: a smaller stage completed, scaled by the ratio of both estimates.
+3. `estimated`: Core's estimate plus the Spectrum history the steps can fill.
+
+Measurements live with the applied VDN model and are lost when it is reloaded.
+Interrupted stages are not stored. An out-of-memory error clears all of them.
+A change in other nodes that raises memory use is unknown until the next stage
+completes. Resetting the peak counters also affects other tools that read them.
+
+## Reclaim and eviction
 
 If memory is short, VDN first attempts to release **its own idle retained
 scan/window/activation buffers** and rechecks Core's free/reclaimable-memory
@@ -60,28 +79,19 @@ buffers use the original delegate path.
 
 ## Device-wide workspace check
 
-This check is off by default. Set `VDN_PHYSICAL_ADMISSION=1` to enable it when
-other processes hold memory on the sampling device and sampling slows down from
-driver paging. An enabled check can move the text encoder to host memory, so
-the next new prompt must transfer it back. When the check is off, lifecycle
-tracing still records the device counters and the workspace target.
-
-After the allocator target passes, retained CUDA sampling compares the retained
-target, including the 10 GiB retained allowance, with UUID-matched NVML free
-bytes and backend-specific allocator credit. Each check independently compares
-supply with demand. CUDA free bytes never enter the NVML sum. Subtracting the
-allowance from just the physical target can hide a shortfall when the driver
-reports more free memory than is physically available. NVML cannot establish
-a process residency budget or guarantee that a later allocation will fit.
+After the allocator target passes, retained CUDA sampling compares the
+workspace above, plus Core's reserved memory, with UUID-matched NVML free bytes
+and backend-specific allocator credit. CUDA free bytes never enter the NVML
+sum. NVML cannot establish a process residency budget or guarantee that a
+later allocation will fit. Set `VDN_PHYSICAL_ADMISSION=0` to disable the check.
+Lifecycle tracing then still records the device counters.
 
 The native allocator credit excludes active and inactive split bytes.
 With `cudaMallocAsync`, the device check uses NVML free bytes alone
 (`supply=nvml_only`). Core still counts idle pool capacity. The driver
 can expand the pool despite idle bytes when allocation sizes or stream
-dependencies change. If the pool could cover the entire confirmed deficit,
-VDN trims it once and checks actual device recovery before any encoder move.
-Otherwise the trim follows the bounded move. This conservative policy can
-increase host use and subsequent text encoding time.
+dependencies change. On a deficit VDN therefore trims the pool first and checks
+the device again. Only the remaining deficit can move encoder weights.
 Missing UUIDs, incompatible capacities, invalid counters and unsupported
 backends leave the existing allocator policy in effect.
 
@@ -124,7 +134,7 @@ shows which counters changed during a cache trim.
 
 ## Receipts
 
-At custom-node import, `sampling admission source policy=bounded_headroom_v4`
+At custom-node import, `sampling admission source policy=measured_workspace_v5`
 reports the loaded `vdn_h3.hybrid` module path and the importing package path.
 These are loaded-module paths, not a Git revision or a hash of files on disk.
 If another package imported an older `vdn_h3` first, `policy=unversioned` and
@@ -136,7 +146,7 @@ the installation and sampling receipts provide that separate evidence.
 
 The `sampling preparation` receipt reports `prepare_elapsed_ms` and `success`
 for delegated Core/wrapper preparation. Successful retained CUDA preparation
-then emits `sampling admission policy=bounded_headroom_v4`, including the stage,
+then emits `sampling admission policy=measured_workspace_v5`, including the stage,
 requested and available MiB, whether eviction was requested, protected counts,
 full-unload names/count, `eviction_passes`, `target_met`, `scratch_reclaim`,
  `reclaim_elapsed_ms`, `scratch_cache_trimmed` and `eviction_elapsed_ms`.
@@ -186,16 +196,16 @@ The startup source receipt can be checked before queuing a generation. If it is
 missing or unversioned, or points at another package, keep the Patcher Update
 operation log and startup log for source diagnosis. A full sampling run is not
 needed merely to establish import provenance. Successful retained CUDA sampling
-must still publish `sampling admission policy=bounded_headroom_v4`.
+must still publish `sampling admission policy=measured_workspace_v5`.
 
-For packed H3 sampling with Spectrum VRAM history, the physical target adds
-one history buffer at configured capacity. The receipt reports this addition
+Before a measurement exists, packed H3 sampling with Spectrum VRAM history adds
+the history slots that the sampler's steps can fill, up to the configured limit. The receipt reports this addition
 as `history_bytes`. Each entry contains the padded target video patch rows
 and both audio channels at the model hidden width and dtype. If current
 latent shapes are unavailable or differ in packed length, the estimate uses
 the largest input elements per row and may underestimate padding or audio.
-Probe stages and system RAM history add zero. A short stage may fill only
-part of the buffer. This estimate never increases mandatory Core admission
+Probe stages and system RAM history add zero. A solver with several model
+evaluations per step can fill more slots. This estimate never increases mandatory Core admission
 or overrides the encoder and host limits.
 
 Native grouped inference can share the packed value slice when RoPE keeps

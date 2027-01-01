@@ -10,10 +10,9 @@ import comfy.model_management as management
 import comfy.sampler_helpers
 from comfy.model_patcher import ModelPatcher
 
-from vdn_h3 import hybrid, policy
+from vdn_h3 import hybrid
 
 GIB = 1 << 30
-RETAINED_SAMPLING_HEADROOM_BYTES = 10 * GIB
 
 
 def _model(device="cuda"):
@@ -32,7 +31,7 @@ def budget(monkeypatch):
                         lambda *_args: (2 * GIB, GIB))
     monkeypatch.setattr(hybrid.comfy.sampler_helpers, "get_additional_models",
                         lambda *_args: ([], GIB // 2))
-    return 2 * GIB + GIB // 2 + GIB // 4 + RETAINED_SAMPLING_HEADROOM_BYTES
+    return 2 * GIB + GIB // 2 + GIB // 4
 
 
 @pytest.mark.parametrize("disable_smart_memory", [False, True])
@@ -58,7 +57,7 @@ def test_sufficient_headroom_preserves_unrelated_models(monkeypatch, caplog, bud
     assert wrapped(executor, model, (1, 1, 1), conds) is prepared
     assert len(calls) == 1
     assert management.current_loaded_models is loaded
-    assert "policy=bounded_headroom_v4" in caplog.text
+    assert "policy=measured_workspace_v5" in caplog.text
     assert "eviction_requested=False" in caplog.text
     assert caplog.text.index("sampling preparation") < caplog.text.index("sampling admission")
 
@@ -321,7 +320,7 @@ def test_core_minimum_inference_floor_is_retained(monkeypatch, budget):
     prepared = (model.model, {}, [])
     wrapped = hybrid.make_prepare_sampling_memory_wrapper(SimpleNamespace(retain_buffers=True))
     assert wrapped(lambda *_args, **_kwargs: prepared, model, (1, 2, 3), {}) is prepared
-    assert requests == [20 * GIB + RETAINED_SAMPLING_HEADROOM_BYTES]
+    assert requests == [20 * GIB]
 
 
 def test_partial_recovery_reconciles_remaining_shortfall_once(monkeypatch, caplog, budget):
@@ -407,10 +406,6 @@ def test_failed_core_preparation_propagates_without_admission(monkeypatch, caplo
     assert caught.value is failure
     assert "stage=high success=False prepare_elapsed_ms=250.000" in caplog.text
     assert "sampling admission" not in caplog.text
-
-
-def test_admission_shares_the_auto_retention_allowance():
-    assert policy.RETAINED_SAMPLING_HEADROOM_BYTES == RETAINED_SAMPLING_HEADROOM_BYTES
 
 
 @pytest.mark.parametrize("cleanup_fails", [False, True])

@@ -14,7 +14,7 @@ GPU = torch.device("cuda:1")
 
 @pytest.fixture(autouse=True)
 def enabled(monkeypatch):
-    monkeypatch.setenv("VDN_PHYSICAL_ADMISSION", "1")
+    monkeypatch.delenv("VDN_PHYSICAL_ADMISSION", raising=False)
 
 
 def test_lookup_uses_cuda_uuid_and_balances_init(monkeypatch):
@@ -277,10 +277,8 @@ def test_interrupted_core_offload_leaves_a_loadable_encoder(monkeypatch, core_en
 
 
 def test_retained_target_when_allocator_and_device_disagree(monkeypatch, encoder):
-    from vdn_h3 import hybrid
-
     workspace = 15676168400
-    target = workspace + hybrid.RETAINED_SAMPLING_HEADROOM_BYTES
+    target = workspace + 10 * G
     nvml, cuda, reusable = 20002992128, 21619994624, 4886271040
     assert workspace < nvml + reusable < target < cuda + reusable
     encoder.free = nvml
@@ -300,7 +298,7 @@ def test_async_requires_driver_headroom_after_encoder_move(monkeypatch, encoder)
     monkeypatch.setattr(dp, "snapshot", lambda dev: dict(
         backend="cudaMallocAsync", nvml_free=encoder.free, reusable=idle + encoder.cached))
     result = dp.protect_workspace(GPU, (), target, None, False)
-    assert encoder.moves == [6433077456] and encoder.trims == 1
+    assert encoder.moves == [6433077456] and encoder.trims == 2
     assert result["supply"] == "nvml_only" and result["status"] == "recovered"
     assert dp._available(dict(backend="cudaMallocAsync", nvml_free=23805714432,
                               reusable=2798226392)) < target
@@ -343,13 +341,9 @@ def test_async_full_offload_obeys_host_budget(monkeypatch, encoder):
     assert "full_offload" not in result and encoder.moves == [7 * G]
 
 
-@pytest.mark.parametrize("value", [None, "", "0"])
 @pytest.mark.parametrize("trace", [False, True])
-def test_default_keeps_every_model_and_only_reads_counters(monkeypatch, value, trace):
-    if value is None:
-        monkeypatch.delenv("VDN_PHYSICAL_ADMISSION")
-    else:
-        monkeypatch.setenv("VDN_PHYSICAL_ADMISSION", value)
+def test_disabled_check_only_reads_counters(monkeypatch, trace):
+    monkeypatch.setenv("VDN_PHYSICAL_ADMISSION", "0")
     monkeypatch.setenv("H3_LIFECYCLE_TRACE", "1" if trace else "0")
     sample = {"nvml_free": 0}
     monkeypatch.setattr(dp, "snapshot", lambda device: sample)

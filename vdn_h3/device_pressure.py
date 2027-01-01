@@ -15,8 +15,7 @@ _log = logging.getLogger("comfy.vdn")
 
 
 def enabled():
-    # Opt-in: moving an idle encoder off the device makes the next text encoding reload it.
-    return os.environ.get("VDN_PHYSICAL_ADMISSION") == "1"
+    return os.environ.get("VDN_PHYSICAL_ADMISSION") != "0"
 
 
 def tracing():
@@ -157,10 +156,9 @@ def protect_workspace(device, protected, workspace, runtime, already_reclaimed):
     deficit = workspace - _available(current)
     if deficit <= 0:
         return result
-    # On a warm sampler the idle pool can cover the entire gap. Give it
-    # one chance to return those bytes before moving any encoder weights.
-    # Otherwise combine the pool trim with the bounded encoder move below.
-    if current.get("backend") == "cudaMallocAsync" and current["reusable"] >= deficit:
+    # Return the idle pool first. Otherwise its bytes would be replaced by
+    # encoder weights that did not have to move.
+    if current.get("backend") == "cudaMallocAsync" and current["reusable"] > 0:
         mm.soft_empty_cache()
         current = snapshot(device)
         result["after_pool_trim"] = current

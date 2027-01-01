@@ -6,7 +6,7 @@
 
 - Release native RoPE views before output projection and reuse packed V with read-only grouped providers.
 
-- Include retained scratch headroom in the device-wide workspace check and add the configured Spectrum VRAM history capacity to the physical target for packed H3 sampling. With cudaMallocAsync, require driver-visible capacity for physical admission.
+- Size sampling admission from the measured workspace of completed stages, or from the estimate for the current resolution, length and steps. Remove the fixed 10 GiB allowance from both the allocator target and the device-wide check. The check then runs by default; `VDN_PHYSICAL_ADMISSION=0` disables it.
 
 - Add an optional device-wide workspace check for retained CUDA sampling, enabled with `VDN_PHYSICAL_ADMISSION=1`. A confirmed shortfall can trigger one partial offload of an idle H3 text encoder.
 

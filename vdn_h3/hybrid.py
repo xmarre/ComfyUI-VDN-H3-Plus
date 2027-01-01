@@ -23,7 +23,7 @@ from comfy.patcher_extension import WrappersMP
 
 from vdn_h3.query_positions import native_plan_summary
 from vdn_h3.softmax_provider import KEY_V4, PREPROCESS_KEY, QKV_PROJECTION_KEY
-from vdn_h3.policy import RETAINED_SAMPLING_HEADROOM_BYTES
+from vdn_h3.workspace import SamplingRun, StageWorkspace, active_run
 from vdn_h3 import compiler_guard, device_pressure
 from vdn_h3.runtime import RuntimeBufferOwner
 from vdn_h3.spec import resolve_branch_weights
@@ -39,7 +39,7 @@ VDN_EXTERNAL_SEQUENCE_MODE = "dense_gate_no_linear"
 
 FLOW_STAGE_KEY = "h3_flow_stage"
 FLOW_PARTITIONED_PROGRESSIVE_KEY = "h3_flow_partitioned_progressive_v1"
-SAMPLING_ADMISSION_POLICY = "bounded_headroom_v4"
+SAMPLING_ADMISSION_POLICY = "measured_workspace_v5"
 
 
 def _once(key, message):
@@ -66,6 +66,7 @@ class VDNState:
         self.softmax_backend = "grouped"
         self.query_position_owner_generation = "vdn-" + uuid.uuid4().hex
         self.runtime = RuntimeBufferOwner(retain_buffers, defer_factor_checks=True)
+        self.workspace = StageWorkspace()
         self._layout = contextvars.ContextVar(f"vdn_layout_{id(self)}", default=None)
 
     @property
@@ -166,7 +167,11 @@ def make_layout_wrapper(state):
                 f"buffers={'retained' if state.retain_buffers else 'transient'}",
             )
             try:
-                return executor(*args, **kwargs)
+                result = executor(*args, **kwargs)
+                run = active_run.get()
+                if run is not None:
+                    run.sample()
+                return result
             except comfy.model_management.InterruptProcessingException:
                 # All persistent scratch belongs to this VDNState, so a cancelled
                 # execution can release it without touching another node/model.
@@ -488,7 +493,7 @@ _sampling_shapes = contextvars.ContextVar("vdn_sampling_shapes", default=None)
 
 
 def _history_bytes(model, noise_shape, options, stage):
-    """Estimate one Spectrum history ring from this sampler's packed H3 latents."""
+    """Estimate the Spectrum history that this sampler's steps can fill."""
     binding = options.get("spectrum_h3_binding") if isinstance(options, dict) else None
     config = getattr(getattr(binding, "runtime", None), "config", None)
     if (stage == "probe" or not getattr(config, "enabled", False)
@@ -518,10 +523,13 @@ def _history_bytes(model, noise_shape, options, stage):
         if (v[:2] == (1, video) and a[:2] == (1, audio)
                 and math.prod(v) + math.prod(a) == length):
             rows = v[2] * ((v[3] + 1) // 2) * ((v[4] + 1) // 2) + a[2] * a[3]
+    run = active_run.get()
+    if run is not None and run.steps is not None:
+        slots = min(slots, run.steps)
     return rows * width * dtype.itemsize * slots
 
 
-def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_models, device, stage, *, runtime=None, history_bytes=0):
+def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_models, device, stage, *, runtime=None, history_bytes=0, workspace=None):
     # Core has now reconciled clones/patches and loaded conditioning, nested
     # and hook-provided models. Reserve scratch without evicting that set.
     memory_required, _minimum = comfy.sampler_helpers.estimate_memory(
@@ -530,10 +538,16 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
     _models, inference_memory = comfy.sampler_helpers.get_additional_models(
         conds, model.model_dtype(),
     )
-    required = max(
-        comfy.model_management.minimum_inference_memory(),
-        memory_required + inference_memory + comfy.model_management.extra_reserved_memory(),
-    ) + RETAINED_SAMPLING_HEADROOM_BYTES
+    minimum = comfy.model_management.minimum_inference_memory()
+    reserve = comfy.model_management.extra_reserved_memory()
+    estimate = memory_required + inference_memory
+    basis = int(estimate + history_bytes)
+    run = active_run.get()
+    key = (history_bytes > 0, stage, tuple(noise_shape), run.steps if run is not None else None)
+    demand, demand_source = (basis, "estimated") if workspace is None else workspace.predict(key, basis)
+    # Core's estimate stays the floor for its own target. A measurement can only raise it.
+    required = max(minimum, max(estimate, demand if demand_source != "estimated" else 0) + reserve)
+    physical_target = max(minimum, demand + reserve)
 
     required_models = dict.fromkeys([model, *additional_models])
     for required_model in tuple(required_models):
@@ -598,12 +612,10 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
     pressure_started = monotonic()
     if free_after >= required:
         pressure = device_pressure.protect_workspace(
-            # History grows across evaluations. Its capacity is advisory
-            # because the actual/forecast schedule can leave slots unused.
-            device, keep_loaded, required + history_bytes,
+            device, keep_loaded, physical_target,
             runtime, reclaimed_scratch is not None,
         )
-        pressure["history_bytes"] = history_bytes
+        pressure.update(history_bytes=history_bytes, demand_bytes=demand, demand_source=demand_source)
         if pressure.get("moved") is not None or "after_pool_trim" in pressure:
             free_after = comfy.model_management.get_free_memory(device)
     pressure_elapsed_ms = (monotonic() - pressure_started) * 1000.0
@@ -641,10 +653,12 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
             f"available {free_after / (1 << 20):.3f} MiB. "
             "Prepared sampling models were preserved."
         )
+    if run is not None:
+        run.begin(device, key, basis)
 
 
 def make_prepare_sampling_memory_wrapper(state):
-    """Reserve finite retained headroom after Core prepares the required models."""
+    """Reserve the stage's workspace after Core prepares the required models."""
 
     def wrap(
         executor,
@@ -705,6 +719,7 @@ def make_prepare_sampling_memory_wrapper(state):
                 model, noise_shape, prepared_conds, additional_models, device, stage,
                 runtime=getattr(state, "runtime", None),
                 history_bytes=_history_bytes(model, noise_shape, model_options, stage),
+                workspace=getattr(state, "workspace", None),
             )
         except BaseException:
             # Core has not returned this prepared set to the sampler's cleanup
@@ -751,14 +766,25 @@ def make_outer_release_wrapper(state):
                         and all(type(d) is int and d > 0 for d in s)
                         for s, n in zip(shapes, (5, 4)))):
             packed = tuple(map(tuple, shapes))
+        sigmas = kwargs.get("sigmas", args[3] if len(args) > 3 else None)
+        steps = max(1, len(sigmas) - 1) if isinstance(sigmas, torch.Tensor) and sigmas.ndim == 1 else None
+        workspace = getattr(state, "workspace", None)
+        run = SamplingRun(workspace, steps) if workspace is not None and state.retain_buffers else None
         token = _sampling_shapes.set(packed)
+        run_token = active_run.set(run)
         error = None
         try:
-            return executor(*args, **kwargs)
+            result = executor(*args, **kwargs)
+            if run is not None:
+                run.commit()
+            return result
         except BaseException as exc:
             error = exc
+            if run is not None:
+                run.fail(exc)
             raise
         finally:
+            active_run.reset(run_token)
             _sampling_shapes.reset(token)
             release = bool(
                 state.retain_buffers
