@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Keep the originals of VDN's patched fused INT8 `fc2` weights in host memory. With `--highvram` they occupied the GPU a second time.
+
+- Include the pool growth of a measured stage in the device-wide check. Live tensors alone understated the physical need, so sampling could exceed device memory.
+
 - Allow Core to fully offload an idle H3 text encoder when the async allocator faces a physical deficit at least as large as its remaining weights and host headroom permits.
 
 - Release native RoPE views before output projection and reuse packed V with read-only grouped providers.

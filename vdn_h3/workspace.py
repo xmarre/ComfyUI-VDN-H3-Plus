@@ -13,14 +13,15 @@ active_run = contextvars.ContextVar("vdn_sampling_run", default=None)
 
 
 def _counters(device, *, reset=False):
-    """Return current and peak allocator bytes, or None when they are unavailable."""
+    """Return current and peak allocated bytes, then current and peak pool bytes."""
     try:
         if not torch.cuda.is_available():
             return None
         if reset:
             torch.cuda.reset_peak_memory_stats(device)
         stats = torch.cuda.memory_stats(device)
-        return stats["allocated_bytes.all.current"], stats["allocated_bytes.all.peak"]
+        return (stats["allocated_bytes.all.current"], stats["allocated_bytes.all.peak"],
+                stats["reserved_bytes.all.current"], stats["reserved_bytes.all.peak"])
     except (RuntimeError, KeyError, AssertionError):
         return None
 
@@ -32,7 +33,9 @@ class _Stage:
     basis: int
     allocated: int
     trim: bool
+    pool: int
     peak: int = 0
+    pool_peak: int = 0
 
 
 class SamplingRun:
@@ -47,7 +50,7 @@ class SamplingRun:
         self.commit()
         counters = _counters(device, reset=True)
         if counters is not None:
-            self.stage = _Stage(device, key, basis, counters[0], trim)
+            self.stage = _Stage(device, key, basis, counters[0], trim, counters[2])
 
     def sample(self):
         """Keep the highest peak. Other tools can reset the allocator's own peak."""
@@ -59,6 +62,7 @@ class SamplingRun:
             self.stage = None
             return
         stage.peak = max(stage.peak, counters[1])
+        stage.pool_peak = max(stage.pool_peak, counters[3])
         if stage.trim:
             # The admission counted on idle pool blocks. Return them when the
             # device has less free memory than the pool holds idle.
@@ -68,10 +72,17 @@ class SamplingRun:
 
     def commit(self):
         stage, self.stage = self.stage, None
-        # Count live tensors only. Pool growth also contains idle blocks that the
-        # allocator keeps while the device has room.
-        if stage is not None and stage.peak > stage.allocated:
-            self.workspace.record(stage.key, stage.basis, stage.peak - stage.allocated)
+        if stage is None or stage.peak <= stage.allocated:
+            return
+        used = stage.peak - stage.allocated
+        self.workspace.record(stage.key, stage.basis, used)
+        # Blocks of one size do not always serve the next operation, so the pool
+        # can grow although it holds enough idle bytes. A pool that did not grow
+        # needed no more than the live tensors. Idle blocks from before the stage
+        # are not part of its need.
+        grown = max(0, stage.pool_peak - stage.pool)
+        self.workspace.record_pool(stage.key, max(0, min(
+            grown, stage.pool_peak - stage.allocated - used)))
 
     def fail(self, error):
         self.stage = None
@@ -87,9 +98,11 @@ class StageWorkspace:
 
     def __init__(self):
         self.records = {}
+        self.pools = {}
 
     def clear(self):
         self.records.clear()
+        self.pools.clear()
 
     def record(self, key, basis, used):
         known = self.records.pop(key, None)
@@ -98,7 +111,16 @@ class StageWorkspace:
             basis, used = known
         self.records[key] = (basis, used)
         while len(self.records) > self.LIMIT:
+            self.pools.pop(next(iter(self.records)), None)
             self.records.pop(next(iter(self.records)))
+
+    def record_pool(self, key, idle):
+        """Keep the pool bytes that the latest run of a stage held above its live peak."""
+        self.pools[key] = idle
+
+    def pool(self, key):
+        """Return those bytes for a measured stage. Other sizes are estimates already."""
+        return self.pools.get(key, 0) if key in self.records else 0
 
     def predict(self, key, basis):
         """Return bytes and their source. ``basis`` is the estimate for this stage.

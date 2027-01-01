@@ -580,7 +580,10 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
     reserve = comfy.model_management.extra_reserved_memory()
     known = demand_source != "estimated"
     required = max(minimum, (demand if known else memory_required + inference_memory) + reserve)
-    physical_target = max(minimum, demand + reserve)
+    # Core counts idle pool blocks as free. The device does not, so its target
+    # includes the blocks that this stage could not reuse last time.
+    idle = workspace.pool(key) if demand_source == "measured" else 0
+    physical_target = max(minimum, demand + idle + reserve)
 
     required_models = dict.fromkeys([model, *additional_models])
     for required_model in tuple(required_models):
@@ -648,7 +651,8 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
             device, keep_loaded, physical_target,
             runtime, reclaimed_scratch is not None, credit_pool=known,
         )
-        pressure.update(history_bytes=history_bytes, demand_bytes=demand, demand_source=demand_source)
+        pressure.update(history_bytes=history_bytes, demand_bytes=demand, demand_source=demand_source,
+                        pool_bytes=idle)
         if pressure.get("moved") is not None or "after_pool_trim" in pressure:
             free_after = comfy.model_management.get_free_memory(device)
     pressure_elapsed_ms = (monotonic() - pressure_started) * 1000.0

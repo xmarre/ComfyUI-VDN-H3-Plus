@@ -30,9 +30,13 @@ completed, so resident model bytes are not added again.
 
 VDN resets the CUDA peak counters at admission and reads them after each model
 evaluation. When a stage completes, it stores the peak above the admitted
-baseline for that stage, latent shape, step count and history use. Only live
-tensors count. Pool growth is not a need: the allocator keeps idle blocks while
-the device has room.
+baseline for that stage, latent shape, step count and history use. Core's target
+counts live tensors only, because Core treats idle pool blocks as free.
+
+The pool can grow past the live peak when its idle blocks do not fit the next
+allocation. VDN stores that growth separately and adds it to the device-wide
+target of the same stage (`pool_bytes`). Idle blocks from before the stage do not
+count. Scaled and estimated sizes do not include pool growth.
 
 The device-wide check uses the first available source:
 
@@ -48,12 +52,22 @@ Core's preparation. Otherwise Core would move idle weights before this check run
 With a known size, the device-wide check also counts the pool blocks that stay
 idle after a trim. In that case VDN trims the pool again after a model evaluation
 if it holds more idle bytes than the device has free. Fragmented blocks may still
-be unusable, so a tight fit can exceed physical memory for a short time.
+be unusable, so the first run at a size can exceed physical memory for a short
+time if the device is almost full.
 
 Measurements live with the applied VDN model and are lost when it is reloaded.
 Interrupted stages are not stored. An out-of-memory error clears all of them.
 A change in other nodes that raises memory use is unknown until the next stage
 completes. Resetting the peak counters also affects other tools that read them.
+
+## Originals of patched weights
+
+Bypass mode patches the fused INT8 `mlp.fc2` weights. Core keeps the original of
+each patched weight on the model's offload device. With `--highvram` that is the
+GPU, so these weights would occupy it twice. VDN moves the originals to host
+memory after the model loads, if the host has at least twice their size
+available. Core restores them from there when the patches change. Merge mode and
+patches from other nodes are unchanged.
 
 ## Reclaim and eviction
 

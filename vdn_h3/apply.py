@@ -159,6 +159,33 @@ def _native_patch_projected_curve(new_model, terms_by_module, bias_terms_by_modu
     return weight_patches, bias_patches
 
 
+def _backups_to_host(new_model, keys):
+    """Keep the originals of VDN's patched weights in host memory.
+
+    Core stores the original of a patched weight on the model's offload device.
+    That is the GPU when models stay resident, so each patched weight would
+    occupy the GPU twice. Core restores from a host copy on its normal path.
+    """
+    keys = frozenset(keys)
+
+    def on_load(patcher, *_args):
+        if patcher.is_dynamic():
+            return
+        found = [(key, patcher.backup[key]) for key in keys if key in patcher.backup]
+        found = [(key, saved) for key, saved in found if saved.weight.device.type == "cuda"]
+        size = sum(saved.weight.nbytes for _, saved in found)
+        host = torch.device("cpu")
+        # Leave as much host memory free as the copies take.
+        if not found or comfy.model_management.get_free_memory(host) < 2 * size:
+            return
+        for key, saved in found:
+            patcher.backup[key] = saved._replace(weight=saved.weight.to(host))
+        _log.info("[vdn] moved %d original weights to host memory: %.1f MiB", len(found), size / (1 << 20))
+
+    new_model.add_callback_with_key(
+        comfy.patcher_extension.CallbacksMP.ON_LOAD, "vdn_h3_backups", on_load)
+
+
 def _int8_fused_fc2(dm, modules):
     """Return fc2 targets whose fused quantized forward bypasses module.forward.
 
@@ -699,6 +726,7 @@ def apply_adapters(
     pruned = _is_pruned_base(dm)
     report = {}
     curve_terms = {}
+    native_keys = set()
     runtime_terms = defaultdict(list)
     runtime_bias_terms = defaultdict(list)
 
@@ -739,6 +767,7 @@ def apply_adapters(
                     new_model, fused_terms, s
                 )
                 native_patches += fused_native_targets
+                native_keys.update(f"diffusion_model.{module}.weight" for module in fused_terms)
 
         report[name] = {
             "native_weight_patches": native_patches,
@@ -760,6 +789,9 @@ def apply_adapters(
                 fused_native_targets,
                 curve_count,
             )
+
+    if native_keys:
+        _backups_to_host(new_model, native_keys)
 
     projected_curve = {}
     curve_bias_terms = {}

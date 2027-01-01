@@ -17,14 +17,17 @@ HIGH = (True, "high", (1, 1, 200), 6)
 class Allocator:
     def __init__(self, allocated=20 * GIB):
         self.allocated = self.peak = allocated
+        self.pool = self.pool_peak = allocated
 
     def counters(self, device, *, reset=False):
         if reset:
-            self.peak = self.allocated
-        return self.allocated, self.peak
+            self.peak, self.pool_peak = self.allocated, self.pool
+        return self.allocated, self.peak, self.pool, self.pool_peak
 
-    def spike(self, size):
+    def spike(self, size, idle=0):
         self.peak = max(self.peak, self.allocated + size)
+        self.pool = max(self.pool, self.allocated + size + idle)
+        self.pool_peak = max(self.pool_peak, self.pool)
 
 
 @pytest.fixture
@@ -64,6 +67,28 @@ def test_peak_survives_external_reset_and_ignores_earlier_work(allocator):
     run.sample()
     run.commit()
     assert sizes.records == {LOW: (30 * GIB, 11 * GIB)}
+
+
+@pytest.mark.parametrize("before,idle,expected", [
+    (0, 0, 0),  # the live tensors fill the pool
+    (0, 4, 4),  # the pool grew past them
+    (20, 0, 0),  # a large pool from earlier work did not grow
+    (8, 4, 4),  # partly reused, then grown
+    (13, 4, 2),  # earlier idle blocks are not a need
+])
+def test_pool_growth_counts_only_what_the_stage_added(allocator, before, idle, expected):
+    allocator.pool += before * GIB
+    sizes = StageWorkspace()
+    run = SamplingRun(sizes)
+    run.begin("cuda", LOW, 30 * GIB)
+    allocator.spike(11 * GIB, idle * GIB)
+    run.sample()
+    run.commit()
+    assert sizes.records[LOW] == (30 * GIB, 11 * GIB)
+    assert sizes.pool(LOW) == expected * GIB
+    assert sizes.pool(HIGH) == 0
+    sizes.clear()
+    assert sizes.pool(LOW) == 0
 
 
 @pytest.mark.parametrize("trim,free,trims", [(False, 1, 0), (True, 1, 1), (True, 9, 0)])
@@ -153,7 +178,7 @@ def test_missing_counters_keep_the_estimate(monkeypatch):
 
 
 def test_second_run_is_admitted_with_the_measured_size(monkeypatch, allocator, h3):
-    """Estimate first, measurement next. Neither target has a fixed allowance."""
+    """Estimate first, measurement next. Only the device target includes the pool growth."""
     model = h3
     estimate, history, reserve = 14 * GIB, 8 * GIB, GIB // 2
     monkeypatch.setattr(hybrid, "_cuda_allocator_snapshot", lambda device=None: None)
@@ -175,14 +200,14 @@ def test_second_run_is_admitted_with_the_measured_size(monkeypatch, allocator, h
     def sample(noise, latent, sampler, sigmas):
         assert active_run.get().steps == 10
         prepare(lambda *a, **k: (model.model, {}, []), model, (1, 1, 100), {}, {})
-        allocator.spike(11 * GIB)
+        allocator.spike(11 * GIB, 3 * GIB)
         active_run.get().sample()
 
     for _ in range(2):
         outer(sample, None, None, None, torch.linspace(1, 0, 11))
         free[0] = 11 * GIB + reserve
     assert active_run.get() is None
-    assert targets == [(estimate + history + reserve, False), (11 * GIB + reserve, True)]
+    assert targets == [(estimate + history + reserve, False), (14 * GIB + reserve, True)]
 
 
 def test_history_counts_only_fillable_slots():
