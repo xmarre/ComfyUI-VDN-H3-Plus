@@ -58,26 +58,68 @@ Core may partially unload them. The keep list is preparation-local and retains
 no model or tensor across calls. CPU execution and execution without retained
 buffers use the original delegate path.
 
-## Native grouped attention
+## Device-wide workspace check
 
-Native grouped inference can share the packed value slice when RoPE keeps
-the packed query and key slices live. A v4 provider opts in with
-`_vdn_readonly_strided_value_v1 = True`. The provider must accept a strided
-value tensor with shared storage, read it synchronously and never mutate or
-retain it. A preprocessing hook disables sharing. Separate QKV producers
-continue to supply independent carriers. Temporary RoPE views are released
-before the output projection.
+After the allocator target passes, retained CUDA sampling compares the retained
+target, including the 10 GiB retained allowance, with UUID-matched NVML free
+bytes and backend-specific allocator credit. Each check independently compares
+supply with demand. CUDA free bytes never enter the NVML sum. Subtracting the
+allowance from just the physical target can hide a shortfall when the driver
+reports more free memory than is physically available. NVML cannot establish
+a process residency budget or guarantee that a later allocation will fit.
 
-## Device memory tracing
+The native allocator credit excludes active and inactive split bytes.
+With `cudaMallocAsync`, the device check uses NVML free bytes alone
+(`supply=nvml_only`). Core still counts idle pool capacity. The driver
+can expand the pool despite idle bytes when allocation sizes or stream
+dependencies change. If the pool could cover the entire confirmed deficit,
+VDN trims it once and checks actual device recovery before any encoder move.
+Otherwise the trim follows the bounded move. This conservative policy can
+increase host use and subsequent text encoding time.
+Missing UUIDs, incompatible capacities, invalid counters and unsupported
+backends leave the existing allocator policy in effect. Set
+`VDN_PHYSICAL_ADMISSION=0` to skip this supplementary check and its telemetry.
 
-With `H3_LIFECYCLE_TRACE=1`, retained CUDA sampling logs UUID-matched NVML
-and allocator counters before an allocator trim and after admission when
-available. These counters are diagnostic only. The Core free-memory check
-alone controls eviction. VDN never selects a text encoder for offload.
+On a shortfall VDN first releases any remaining idle scratch and samples again.
+One offload can then target a static, idle MiniMax H3 text encoder on
+the sampling device. Patchers that share a module with a prepared or active
+entry are excluded, because moving one clone moves all of them. Core moves
+complete modules and can enlarge its transfer buffer during the move. The
+request therefore keeps the largest module and that buffer growth inside the
+CPU headroom and the remaining encoder residency. An encoder that exposes no
+module sizes is left in place.
+
+With `cudaMallocAsync`, when the confirmed physical deficit reaches the
+entire remaining idle encoder size and the host has room for that size plus
+the module and transfer margins, Core unloads the idle encoder completely.
+The receipt then includes `full_offload=True`. The next text encoding may
+need a full reload. Active modules and their clones stay protected.
+
+The offloaded weights first return to PyTorch's allocator. Blocks of that size
+cannot hold a larger activation, and a driver that overcommits does not make
+PyTorch release them. VDN therefore trims the allocator once after a move. The
+offload may also synchronize mapped weights and can increase the next
+conditioning cost. Core may page-lock offloaded weights within its own pinning
+limits.
+
+An error inside the offload can leave a layer split across two devices, with
+Core still reporting the original residency. VDN then detaches the encoder,
+which restores a loadable state at the cost of a complete reload, reports
+`offload_error` and continues with sampling. If detaching fails too, the error
+propagates. The policy never retries an unconfirmed physical deficit. The
+independent Core target must still pass. A reported physical shortfall remains
+a risk even when `target_met=True`.
+
+The admission receipt includes `estimate_bytes`, `inference_bytes`,
+`physical_ms` and a physical check status with supported byte counters.
+`requested` and `moved` describe the extra offload, separately from
+Core eviction passes. The `before` and `after` samples show whether recovered
+bytes are free on the device, reusable in the allocator or held in split blocks. With lifecycle tracing enabled, a pre-trim sample also
+shows which counters changed during a cache trim.
 
 ## Receipts
 
-At custom-node import, `sampling admission source policy=bounded_headroom_v3`
+At custom-node import, `sampling admission source policy=bounded_headroom_v4`
 reports the loaded `vdn_h3.hybrid` module path and the importing package path.
 These are loaded-module paths, not a Git revision or a hash of files on disk.
 If another package imported an older `vdn_h3` first, `policy=unversioned` and
@@ -89,7 +131,7 @@ the installation and sampling receipts provide that separate evidence.
 
 The `sampling preparation` receipt reports `prepare_elapsed_ms` and `success`
 for delegated Core/wrapper preparation. Successful retained CUDA preparation
-then emits `sampling admission policy=bounded_headroom_v3`, including the stage,
+then emits `sampling admission policy=bounded_headroom_v4`, including the stage,
 requested and available MiB, whether eviction was requested, protected counts,
 full-unload names/count, `eviction_passes`, `target_met`, `scratch_reclaim`,
  `reclaim_elapsed_ms`, `scratch_cache_trimmed` and `eviction_elapsed_ms`.
@@ -139,4 +181,22 @@ The startup source receipt can be checked before queuing a generation. If it is
 missing or unversioned, or points at another package, keep the Patcher Update
 operation log and startup log for source diagnosis. A full sampling run is not
 needed merely to establish import provenance. Successful retained CUDA sampling
-must still publish `sampling admission policy=bounded_headroom_v3`.
+must still publish `sampling admission policy=bounded_headroom_v4`.
+
+For packed H3 sampling with Spectrum VRAM history, the physical target adds
+one history buffer at configured capacity. The receipt reports this addition
+as `history_bytes`. Each entry contains the padded target video patch rows
+and both audio channels at the model hidden width and dtype. If current
+latent shapes are unavailable or differ in packed length, the estimate uses
+the largest input elements per row and may underestimate padding or audio.
+Probe stages and system RAM history add zero. A short stage may fill only
+part of the buffer. This estimate never increases mandatory Core admission
+or overrides the encoder and host limits.
+
+Native grouped inference can share the packed value slice when RoPE keeps
+the packed query and key slices live. A v4 provider opts in with
+`_vdn_readonly_strided_value_v1 = True`. The provider must accept a strided
+value tensor with shared storage, read it synchronously and never mutate or
+retain it. A preprocessing hook disables sharing. Separate QKV producers
+continue to supply independent carriers. Temporary RoPE views are released
+before the output projection.

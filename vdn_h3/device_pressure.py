@@ -1,12 +1,22 @@
-"""Read-only device counters for retained H3 sampling traces."""
+"""Optional device-wide check after Core has admitted a retained H3 sampler."""
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import time
 import uuid
 
 import torch
+
+import comfy.model_management as mm
+
+_log = logging.getLogger("comfy.vdn")
+
+
+def enabled():
+    return os.environ.get("VDN_PHYSICAL_ADMISSION") != "0"
+
 
 def tracing():
     return os.environ.get("H3_LIFECYCLE_TRACE", "").strip().lower() not in ("", "0", "false", "off", "no")
@@ -72,3 +82,156 @@ def snapshot(device):
     except Exception:
         # NVML, UUID, and allocator statistics are optional on older builds.
         return None
+
+
+def _available(sample):
+    # cudaMallocAsync reports pool slack, not how much of a future sequence
+    # of large allocations can actually reuse it across streams. Count that
+    # slack in Core admission only. NVML sees it once the driver releases it.
+    if sample.get("backend") == "cudaMallocAsync":
+        return sample["nvml_free"]
+    return sample["nvml_free"] + sample["reusable"]
+
+
+def _encoder(device, protected):
+    entries = tuple(mm.current_loaded_models)
+    # Clones share one module, so moving an idle clone moves the active one.
+    busy = [entry.model for entry in (*protected, *entries)
+            if entry in protected or getattr(entry, "currently_used", True)]
+    for entry in entries:
+        patcher = entry.model
+        if (patcher is None or entry.device != device or entry in protected
+                or getattr(entry, "currently_used", True) or entry.is_dead()):
+            continue
+        cls = type(patcher.model)
+        if (cls.__module__ == "comfy.text_encoders.minimax"
+                and cls.__name__ == "MiniMaxH3TEModel_"
+                and getattr(patcher.offload_device, "type", None) == "cpu"
+                and callable(getattr(patcher, "is_dynamic", None)) and not patcher.is_dynamic()
+                and not any(patcher.is_clone(other) for other in busy)):
+            return patcher
+    return None
+
+
+def _offload_margin(encoder):
+    """Reserved space for module rounding and buffer growth.
+
+    Core stops after the module that crosses the request, and adds the growth
+    of its transfer buffer to the request.
+    """
+    modules = encoder._load_list()
+    largest = max((size for _, size, *_ in modules), default=0)
+    staged = max((cost for cost, *_ in modules), default=0) + mm.NUM_STREAMS * largest
+    buffer = encoder.model.model_offload_buffer_memory
+    margin = max(mm.minimum_inference_memory(), buffer)
+    return margin + largest + max(0, staged - buffer)
+
+
+def protect_workspace(device, protected, workspace, runtime, already_reclaimed):
+    """Best-effort physical margin. Keep Core's independent allocator admission mandatory."""
+    if not enabled():
+        return {"status": "disabled"}
+    before = snapshot(device)
+    if before is None:
+        return {"status": "unavailable"}
+    result = dict(before=before, workspace=workspace, status="sufficient",
+                  available_before=_available(before),
+                  supply="nvml_only" if before.get("backend") == "cudaMallocAsync" else "nvml_plus_reusable")
+    if _available(before) >= workspace:
+        return result
+    if runtime is not None and not already_reclaimed:
+        if runtime.try_release_retained() is None:
+            result["status"] = "busy"
+            return result
+    # Confirm the deficit, including any newly reusable blocks. Do not
+    # convert a transient drop or a stale first reading into an eviction.
+    current = snapshot(device)
+    result["confirmed"] = current
+    if current is None:
+        result["status"] = "unavailable"
+        return result
+    deficit = workspace - _available(current)
+    if deficit <= 0:
+        return result
+    # On a warm sampler the idle pool can cover the entire gap. Give it
+    # one chance to return those bytes before moving any encoder weights.
+    # Otherwise combine the pool trim with the bounded encoder move below.
+    if current.get("backend") == "cudaMallocAsync" and current["reusable"] >= deficit:
+        mm.soft_empty_cache()
+        current = snapshot(device)
+        result["after_pool_trim"] = current
+        if current is None or current.get("backend") != "cudaMallocAsync":
+            result["status"] = "unavailable"
+            return result
+        deficit = workspace - _available(current)
+        if deficit <= 0:
+            result["status"] = "pool_recovered"
+            return result
+    result["deficit"] = deficit
+    encoder = _encoder(device, protected)
+    if encoder is None:
+        result["status"] = "no_idle_encoder"
+        return result
+    resident = encoder.loaded_size()
+    try:
+        host = mm.get_free_memory(torch.device("cpu"))
+    except Exception:
+        result["status"] = "unknown_host_budget"
+        return result
+    result.update(host_available=host, encoder_before=resident)
+    # A finite partial unload cannot fall through LoadedModel.model_unload to
+    # a full detach.
+    try:
+        margin = _offload_margin(encoder)
+        request = min(deficit, min(host, resident) - margin)
+    except (AttributeError, TypeError, ValueError):
+        result["status"] = "unknown_module_budget"
+        return result
+    # A partial request must leave space for the transfer buffer and
+    # module rounding. If even the whole idle encoder cannot close the
+    # physical gap, Core can offload it directly without that GPU reserve.
+    full = (current.get("backend") == "cudaMallocAsync" and resident > 0
+            and deficit >= resident and host >= resident + margin)
+    if not full and request <= 0:
+        result["status"] = "limited"
+        return result
+    # Do not act on a binding that changed while checking the host budget.
+    if _encoder(device, protected) is not encoder or encoder.loaded_size() != resident:
+        result["status"] = "changed"
+        return result
+    if full:
+        entries = [item for item in mm.current_loaded_models if item.model is encoder]
+        if len(entries) != 1 or not callable(getattr(entries[0], "model_unload", None)):
+            result["status"] = "changed"
+            return result
+        entry = entries[0]
+        result.update(requested=resident, full_offload=True)
+        if not entry.model_unload():
+            raise RuntimeError("Core did not complete the idle encoder offload")
+        # Match Core's removal by identity. Detach callbacks can reorder entries.
+        mm.current_loaded_models[:] = [item for item in mm.current_loaded_models if item is not entry]
+        moved = resident
+    else:
+        result["requested"] = request
+        try:
+            moved = encoder.partially_unload(encoder.offload_device, request)
+        except Exception as exc:
+            # Core commits its residency count after the last module. An interrupted
+            # move leaves a layer split across devices that the next load would skip,
+            # so return the whole encoder to its offload device as Core does when a
+            # partial load fails. An encoder that cannot be detached is unusable.
+            _log.warning("[vdn] text encoder offload failed, detaching it: %s: %s", type(exc).__name__, exc)
+            encoder.detach()
+            moved = resident
+            result["error"] = type(exc).__name__
+    # The weights are in PyTorch's cache now. Blocks of that size cannot serve a
+    # multi-GiB activation, and a driver that overcommits does not make PyTorch
+    # drop them first. Return them, or the device usage does not go down.
+    if moved > 0:
+        mm.soft_empty_cache()
+    after = snapshot(device)
+    result.update(moved=moved, encoder_after=encoder.loaded_size(),
+                  after=after, status="offload_error" if "error" in result
+                  else "recovered" if after and _available(after) >= workspace
+                  else "unconfirmed" if after is None else "shortfall")
+    return result

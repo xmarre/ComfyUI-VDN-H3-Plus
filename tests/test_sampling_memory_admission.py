@@ -58,7 +58,7 @@ def test_sufficient_headroom_preserves_unrelated_models(monkeypatch, caplog, bud
     assert wrapped(executor, model, (1, 1, 1), conds) is prepared
     assert len(calls) == 1
     assert management.current_loaded_models is loaded
-    assert "policy=bounded_headroom_v3" in caplog.text
+    assert "policy=bounded_headroom_v4" in caplog.text
     assert "eviction_requested=False" in caplog.text
     assert caplog.text.index("sampling preparation") < caplog.text.index("sampling admission")
 
@@ -440,29 +440,52 @@ def test_admission_failure_cleans_prepared_execution_state(monkeypatch, budget, 
     assert cleaned == [True]
 
 
-@pytest.mark.parametrize("trace", ["0", "1"])
-def test_device_shortfall_does_not_change_residency(monkeypatch, budget, trace):
-    model, text = _model(), _model()
-    loaded = [management.LoadedModel(item) for item in (model, text)]
-    monkeypatch.setattr(management, "current_loaded_models", loaded.copy())
-    monkeypatch.setenv("H3_LIFECYCLE_TRACE", trace)
-    monkeypatch.setenv("VDN_PHYSICAL_ADMISSION", "1")
-    samples = []
+def test_device_deficit_after_successful_trim(monkeypatch, budget):
+    model = _model()
+    calls = []
+    runtime = SimpleNamespace(try_release_retained=lambda: {})
+    samples = iter([budget - GIB, budget - GIB, budget + GIB, budget + GIB])
+    monkeypatch.setattr(management, "get_free_memory", lambda dev: next(samples))
+    monkeypatch.setattr(management, "soft_empty_cache", lambda: calls.append("trim"))
+    monkeypatch.setattr(management, "free_memory", lambda *a, **k: pytest.fail("general eviction"))
+    def pressure(device, keep, workspace, owner, reclaimed):
+        assert workspace == budget and owner is runtime and reclaimed
+        calls.append("device")
+        return {"moved": GIB}
+    monkeypatch.setattr(hybrid.device_pressure, "protect_workspace", pressure)
+    hybrid._reserve_prepared_sampling_memory(model, (1,), {}, [], torch.device("cuda"), "high",
+                                            runtime=runtime)
+    assert calls == ["trim", "device"]
+    assert next(samples, None) is None
 
-    def snapshot(device):
-        samples.append(device)
-        return {"nvml_free": 0, "backend": "cudaMallocAsync"}
 
-    def unexpected(*args, **kwargs):
-        pytest.fail("unexpected trim or model offload")
+def test_spectrum_history_physical_only(monkeypatch, budget):
+    model = _model()
+    model.model_dtype = lambda: torch.int8
+    model.model.get_dtype_inference = lambda: torch.bfloat16
+    model.model.diffusion_model = SimpleNamespace(
+        patch_size=(1, 2, 2), latents_dim=24, audio_latents_dim=32, hidden_size=5376)
+    config = SimpleNamespace(enabled=True, max_history=8, history_storage="vram")
+    options = {"spectrum_h3_binding": SimpleNamespace(runtime=SimpleNamespace(config=config))}
+    state = SimpleNamespace(retain_buffers=True)
+    outer = hybrid.make_outer_release_wrapper(state)
+    prepare = hybrid.make_prepare_sampling_memory_wrapper(state)
+    shapes = [(1, 24, 3, 5, 7), (1, 32, 2, 11)]
+    noise = (1, 1, 24 * 3 * 5 * 7 + 32 * 22)
+    targets = []
+    monkeypatch.setattr(management, "get_free_memory", lambda device: budget)
+    monkeypatch.setattr(hybrid.device_pressure, "protect_workspace",
+                        lambda d, k, w, *a: targets.append(w) or {})
 
-    monkeypatch.setattr(hybrid.device_pressure, "snapshot", snapshot)
-    monkeypatch.setattr(management, "get_free_memory", lambda dev: budget)
-    monkeypatch.setattr(management, "soft_empty_cache", unexpected)
-    monkeypatch.setattr(management, "free_memory", unexpected)
-    monkeypatch.setattr(text, "partially_unload", unexpected)
-    monkeypatch.setattr(loaded[1], "model_unload", unexpected)
-    device = torch.device("cuda")
-    hybrid._reserve_prepared_sampling_memory(model, (1,), {}, [], device, "high")
-    assert management.current_loaded_models == loaded
-    assert samples == ([device] if trace == "1" else [])
+    def sample(**kwargs):
+        prepare(lambda *a, **k: (model.model, {}, []), model, noise, {}, options)
+        assert hybrid._history_bytes(model, (1, 1, 960), options, "low") == 10 * 5376 * 2 * 8
+        assert hybrid._history_bytes(model, noise, options, "probe") == 0
+        raise RuntimeError("interrupted")
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        outer(sample, latent_shapes=shapes)
+    assert hybrid._sampling_shapes.get() is None
+    assert targets == [budget + (3 * 3 * 4 + 22) * 5376 * 2 * 8]
+    config.history_storage = "system_ram"
+    assert hybrid._history_bytes(model, noise, options, "high") == 0
