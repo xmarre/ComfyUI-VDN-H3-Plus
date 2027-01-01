@@ -153,3 +153,22 @@ def test_grouped_producer_capability_keeps_windows_anchors_and_queries():
     assert len(calls) == len(retained._build_window_plan(
         start, end, frames, tokens, bounds, "both", len(q), q.device,
     )["groups"])
+
+
+def test_grouped_packed_value_matches_independent_value():
+    from vdn_h3.softmax_provider import KEY_V4
+
+    def provider(native, *args, **kwargs):
+        return native()
+
+    provider._vdn_readonly_strided_value_v1 = True
+    torch.manual_seed(7)
+    packed = torch.randn(29, 3, 2, 8)
+    q, k, v = packed.unbind(1)
+    original = packed.clone()
+    args = (3, 27, 6, 4, window.window_bounds(6, 1, 3), 8 ** -0.5)
+    opts = dict(anchor_frames="both", transformer_options={KEY_V4: provider})
+    expected = retained.window_softmax_grouped_runtime(q, k, v.clone(), *args, **opts)
+    result = retained.window_softmax_grouped_runtime(q, k, v, *args, **opts)
+    assert torch.equal(packed, original)
+    assert torch.equal(result, expected)

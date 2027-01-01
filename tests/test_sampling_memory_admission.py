@@ -449,7 +449,7 @@ def test_device_deficit_after_successful_trim(monkeypatch, budget):
     monkeypatch.setattr(management, "soft_empty_cache", lambda: calls.append("trim"))
     monkeypatch.setattr(management, "free_memory", lambda *a, **k: pytest.fail("general eviction"))
     def pressure(device, keep, workspace, owner, reclaimed):
-        assert workspace == budget - 10 * GIB and owner is runtime and reclaimed
+        assert workspace == budget and owner is runtime and reclaimed
         calls.append("device")
         return {"moved": GIB}
     monkeypatch.setattr(hybrid.device_pressure, "protect_workspace", pressure)
@@ -457,3 +457,35 @@ def test_device_deficit_after_successful_trim(monkeypatch, budget):
                                             runtime=runtime)
     assert calls == ["trim", "device"]
     assert next(samples, None) is None
+
+
+def test_spectrum_history_physical_only(monkeypatch, budget):
+    model = _model()
+    model.model_dtype = lambda: torch.int8
+    model.model.get_dtype_inference = lambda: torch.bfloat16
+    model.model.diffusion_model = SimpleNamespace(
+        patch_size=(1, 2, 2), latents_dim=24, audio_latents_dim=32, hidden_size=5376)
+    config = SimpleNamespace(enabled=True, max_history=8, history_storage="vram")
+    options = {"spectrum_h3_binding": SimpleNamespace(runtime=SimpleNamespace(config=config))}
+    state = SimpleNamespace(retain_buffers=True)
+    outer = hybrid.make_outer_release_wrapper(state)
+    prepare = hybrid.make_prepare_sampling_memory_wrapper(state)
+    shapes = [(1, 24, 3, 5, 7), (1, 32, 2, 11)]
+    noise = (1, 1, 24 * 3 * 5 * 7 + 32 * 22)
+    targets = []
+    monkeypatch.setattr(management, "get_free_memory", lambda device: budget)
+    monkeypatch.setattr(hybrid.device_pressure, "protect_workspace",
+                        lambda d, k, w, *a: targets.append(w) or {})
+
+    def sample(**kwargs):
+        prepare(lambda *a, **k: (model.model, {}, []), model, noise, {}, options)
+        assert hybrid._history_bytes(model, (1, 1, 960), options, "low") == 10 * 5376 * 2 * 8
+        assert hybrid._history_bytes(model, noise, options, "probe") == 0
+        raise RuntimeError("interrupted")
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        outer(sample, latent_shapes=shapes)
+    assert hybrid._sampling_shapes.get() is None
+    assert targets == [budget + (3 * 3 * 4 + 22) * 5376 * 2 * 8]
+    config.history_storage = "system_ram"
+    assert hybrid._history_bytes(model, noise, options, "high") == 0

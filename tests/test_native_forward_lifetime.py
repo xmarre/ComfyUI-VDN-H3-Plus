@@ -200,3 +200,47 @@ def test_bounded_projection_rejects_shared_or_malformed_carriers():
                     forward(x, transformer_options={QKV_PROJECTION_KEY: malformed})
     finally:
         state._layout.reset(token)
+
+
+def test_rope_packed_storage_released_before_output(monkeypatch):
+    import weakref
+    from vdn_h3 import hybrid
+    from vdn_h3.softmax_provider import KEY_V4, PREPROCESS_KEY
+
+    attn = _TinyAttention().requires_grad_(False)
+    cfg = dict(radius=0, chunk=1, anchor_frames="none",
+               enable_softmax_gate=False, linear_enabled=False)
+    state = VDNState("packed", cfg, [_RawQReadoutBranch()], 1, 2)
+    state.softmax_backend = "grouped"
+    layout = VDNLayout(0, 4, 4, 1, (1, 1), 0, 0, 4, 0, 1, "none")
+    refs = []
+    shared = []
+
+    def rope(q, k, *args, **kwargs):
+        refs.append(weakref.ref(q.untyped_storage()))
+
+    def softmax(q, k, v, *args, **kwargs):
+        shared.append(v.untyped_storage() is q.untyped_storage())
+        return (q + k + v).contiguous()
+
+    def before_output(*args):
+        assert refs[-1]() is None
+
+    def provider():
+        pass
+
+    provider._vdn_readonly_strided_value_v1 = True
+    monkeypatch.setattr(hybrid.comfy.quant_ops.ck, "rms_rope_split_half_", rope)
+    monkeypatch.setattr("vdn_h3.retained.window_softmax_grouped_runtime", softmax)
+    attn.out_proj.register_forward_pre_hook(before_output)
+    x = torch.randn(4, 2)
+    token = state._layout.set(layout)
+    try:
+        with torch.no_grad(), state.runtime.execution():
+            run = make_vdn_forward(attn, state, 0)
+            outputs = [run(x, torch.zeros(1, 1, 1), opts) for opts in (
+                {}, {KEY_V4: provider}, {KEY_V4: provider, PREPROCESS_KEY: object()})]
+    finally:
+        state._layout.reset(token)
+    assert shared == [False, True, False]
+    assert all(torch.equal(out, outputs[0]) for out in outputs)
