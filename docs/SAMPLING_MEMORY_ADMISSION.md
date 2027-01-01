@@ -60,6 +60,12 @@ buffers use the original delegate path.
 
 ## Device-wide workspace check
 
+This check is off by default. Set `VDN_PHYSICAL_ADMISSION=1` to enable it when
+other processes hold memory on the sampling device and sampling slows down from
+driver paging. An enabled check can move the text encoder to host memory, so
+the next new prompt must transfer it back. When the check is off, lifecycle
+tracing still records the device counters and the workspace target.
+
 After the allocator target passes, retained CUDA sampling also checks the Core
 workspace (including its reserve) against UUID-matched NVML free bytes plus
 reusable allocator capacity. This is a separate pressure estimate. CUDA free
@@ -71,8 +77,7 @@ The native allocator credit excludes active and inactive split bytes.
 With cudaMallocAsync the driver pool reports reserved and used bytes. Its
 idle capacity is an estimate of potential reuse, subject to stream ordering.
 Missing UUIDs, incompatible capacities, invalid counters and unsupported
-backends leave the existing allocator policy in effect. Set
-`VDN_PHYSICAL_ADMISSION=0` to skip this supplementary check and its telemetry.
+backends leave the existing allocator policy in effect.
 
 On a shortfall VDN first releases any remaining idle scratch and samples again.
 One partial offload can then target a static, idle MiniMax H3 text encoder on

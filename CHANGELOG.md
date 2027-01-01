@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Check device-wide workspace for retained CUDA sampling. A confirmed shortfall can trigger one partial offload of an idle H3 text encoder.
+- Add an optional device-wide workspace check for retained CUDA sampling, enabled with `VDN_PHYSICAL_ADMISSION=1`. A confirmed shortfall can trigger one partial offload of an idle H3 text encoder.
 
 ## v1.5.11 — 2026-10-21
 
