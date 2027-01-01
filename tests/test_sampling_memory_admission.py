@@ -443,8 +443,8 @@ def test_device_deficit_after_successful_trim(monkeypatch, budget):
     monkeypatch.setattr(management, "get_free_memory", lambda dev: next(samples))
     monkeypatch.setattr(management, "soft_empty_cache", lambda: calls.append("trim"))
     monkeypatch.setattr(management, "free_memory", lambda *a, **k: pytest.fail("general eviction"))
-    def pressure(device, keep, workspace, owner, reclaimed):
-        assert workspace == budget and owner is runtime and reclaimed
+    def pressure(device, keep, workspace, owner, reclaimed, *, credit_pool):
+        assert workspace == budget - GIB and not credit_pool and owner is runtime and reclaimed
         calls.append("device")
         return {"moved": GIB}
     monkeypatch.setattr(hybrid.device_pressure, "protect_workspace", pressure)
@@ -470,7 +470,7 @@ def test_spectrum_history_physical_only(monkeypatch, budget):
     targets = []
     monkeypatch.setattr(management, "get_free_memory", lambda device: budget)
     monkeypatch.setattr(hybrid.device_pressure, "protect_workspace",
-                        lambda d, k, w, *a: targets.append(w) or {})
+                        lambda d, k, w, *a, **_: targets.append(w) or {})
 
     def sample(**kwargs):
         prepare(lambda *a, **k: (model.model, {}, []), model, noise, {}, options)
@@ -481,6 +481,6 @@ def test_spectrum_history_physical_only(monkeypatch, budget):
     with pytest.raises(RuntimeError, match="interrupted"):
         outer(sample, latent_shapes=shapes)
     assert hybrid._sampling_shapes.get() is None
-    assert targets == [budget + (3 * 3 * 4 + 22) * 5376 * 2 * 8]
+    assert targets == [budget - GIB + (3 * 3 * 4 + 22) * 5376 * 2 * 8]
     config.history_storage = "system_ram"
     assert hybrid._history_bytes(model, noise, options, "high") == 0

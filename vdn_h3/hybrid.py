@@ -8,6 +8,7 @@ import logging
 import math
 import time
 import uuid
+from contextlib import contextmanager, nullcontext
 from time import monotonic
 
 import torch
@@ -529,24 +530,56 @@ def _history_bytes(model, noise_shape, options, stage):
     return rows * width * dtype.itemsize * slots
 
 
-def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_models, device, stage, *, runtime=None, history_bytes=0, workspace=None):
-    # Core has now reconciled clones/patches and loaded conditioning, nested
-    # and hook-provided models. Reserve scratch without evicting that set.
-    memory_required, _minimum = comfy.sampler_helpers.estimate_memory(
-        model, noise_shape, conds,
-    )
+def _stage_demand(model, noise_shape, conds, stage, history_bytes, workspace):
+    """Return Core's estimate, its inference share, and the predicted workspace."""
+    memory_required, minimum = comfy.sampler_helpers.estimate_memory(model, noise_shape, conds)
     _models, inference_memory = comfy.sampler_helpers.get_additional_models(
         conds, model.model_dtype(),
     )
-    minimum = comfy.model_management.minimum_inference_memory()
-    reserve = comfy.model_management.extra_reserved_memory()
-    estimate = memory_required + inference_memory
-    basis = int(estimate + history_bytes)
+    # Core's estimate covers a doubled conditional batch. Its minimum covers the
+    # single batch that Core falls back to when memory is short.
+    basis = int(minimum + inference_memory + history_bytes)
     run = active_run.get()
     key = (history_bytes > 0, stage, tuple(noise_shape), run.steps if run is not None else None)
-    demand, demand_source = (basis, "estimated") if workspace is None else workspace.predict(key, basis)
-    # Core's estimate stays the floor for its own target. A measurement can only raise it.
-    required = max(minimum, max(estimate, demand if demand_source != "estimated" else 0) + reserve)
+    demand, source = (basis, "estimated") if workspace is None else workspace.predict(key, basis)
+    return memory_required, inference_memory, basis, key, demand, source
+
+
+@contextmanager
+def _known_workspace(model, noise_shape, conds, stage, history_bytes, workspace):
+    """Let Core prepare with a known workspace instead of its larger estimate."""
+    if workspace is None or not workspace.records:
+        yield
+        return
+    _, inference, _, _, demand, source = _stage_demand(
+        model, noise_shape, conds, stage, history_bytes, workspace)
+    if source == "estimated":
+        yield
+        return
+    base = model.model
+    original = base.memory_required
+    previous = vars(base).get("memory_required")
+    limit = max(0, demand - inference)  # Core adds the inference share itself.
+    base.memory_required = lambda *args, **kwargs: min(original(*args, **kwargs), limit)
+    try:
+        yield
+    finally:
+        if previous is None:
+            del base.memory_required
+        else:
+            base.memory_required = previous
+
+
+def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_models, device, stage, *, runtime=None, history_bytes=0, workspace=None):
+    # Core has now reconciled clones/patches and loaded conditioning, nested
+    # and hook-provided models. Reserve scratch without evicting that set.
+    memory_required, inference_memory, basis, key, demand, demand_source = _stage_demand(
+        model, noise_shape, conds, stage, history_bytes, workspace,
+    )
+    minimum = comfy.model_management.minimum_inference_memory()
+    reserve = comfy.model_management.extra_reserved_memory()
+    known = demand_source != "estimated"
+    required = max(minimum, (demand if known else memory_required + inference_memory) + reserve)
     physical_target = max(minimum, demand + reserve)
 
     required_models = dict.fromkeys([model, *additional_models])
@@ -613,7 +646,7 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
     if free_after >= required:
         pressure = device_pressure.protect_workspace(
             device, keep_loaded, physical_target,
-            runtime, reclaimed_scratch is not None,
+            runtime, reclaimed_scratch is not None, credit_pool=known,
         )
         pressure.update(history_bytes=history_bytes, demand_bytes=demand, demand_source=demand_source)
         if pressure.get("moved") is not None or "after_pool_trim" in pressure:
@@ -653,8 +686,9 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
             f"available {free_after / (1 << 20):.3f} MiB. "
             "Prepared sampling models were preserved."
         )
+    run = active_run.get()
     if run is not None:
-        run.begin(device, key, basis)
+        run.begin(device, key, basis, trim=bool(pressure and pressure.get("pool_credit")))
 
 
 def make_prepare_sampling_memory_wrapper(state):
@@ -691,16 +725,24 @@ def make_prepare_sampling_memory_wrapper(state):
                     else None
                 )
                 prepare_started = time.perf_counter()
+        history = 0
+        scope = nullcontext()
+        if prepare_started is not None:
+            history = _history_bytes(model, noise_shape, model_options, stage)
+            if not force_offload:
+                scope = _known_workspace(
+                    model, noise_shape, conds, stage, history, getattr(state, "workspace", None))
         success = False
         try:
-            result = executor(
-                model,
-                noise_shape,
-                conds,
-                model_options=model_options,
-                force_full_load=force_full_load,
-                force_offload=force_offload,
-            )
+            with scope:
+                result = executor(
+                    model,
+                    noise_shape,
+                    conds,
+                    model_options=model_options,
+                    force_full_load=force_full_load,
+                    force_offload=force_offload,
+                )
             success = True
         finally:
             if prepare_started is not None:
@@ -718,7 +760,7 @@ def make_prepare_sampling_memory_wrapper(state):
             _reserve_prepared_sampling_memory(
                 model, noise_shape, prepared_conds, additional_models, device, stage,
                 runtime=getattr(state, "runtime", None),
-                history_bytes=_history_bytes(model, noise_shape, model_options, stage),
+                history_bytes=history,
                 workspace=getattr(state, "workspace", None),
             )
         except BaseException:

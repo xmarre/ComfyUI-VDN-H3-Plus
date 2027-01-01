@@ -127,8 +127,12 @@ def _offload_margin(encoder):
     return margin + largest + max(0, staged - buffer)
 
 
-def protect_workspace(device, protected, workspace, runtime, already_reclaimed):
-    """Best-effort physical margin. Keep Core's independent allocator admission mandatory."""
+def protect_workspace(device, protected, workspace, runtime, already_reclaimed, *, credit_pool=False):
+    """Best-effort physical margin. Keep Core's independent allocator admission mandatory.
+
+    ``credit_pool`` counts the blocks that stay idle after a trim. Use it when
+    ``workspace`` is a measured size of live tensors.
+    """
     if not enabled():
         result = {"status": "disabled"}
         if tracing():
@@ -166,6 +170,9 @@ def protect_workspace(device, protected, workspace, runtime, already_reclaimed):
             result["status"] = "unavailable"
             return result
         deficit = workspace - _available(current)
+        if deficit > 0 and credit_pool:
+            result["pool_credit"] = current["reusable"]
+            deficit -= current["reusable"]
         if deficit <= 0:
             result["status"] = "pool_recovered"
             return result
@@ -234,6 +241,7 @@ def protect_workspace(device, protected, workspace, runtime, already_reclaimed):
     after = snapshot(device)
     result.update(moved=moved, encoder_after=encoder.loaded_size(),
                   after=after, status="offload_error" if "error" in result
-                  else "recovered" if after and _available(after) >= workspace
+                  else "recovered" if after and _available(after) + (
+                      after["reusable"] if "pool_credit" in result else 0) >= workspace
                   else "unconfirmed" if after is None else "shortfall")
     return result

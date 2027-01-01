@@ -15,19 +15,16 @@ HIGH = (True, "high", (1, 1, 200), 6)
 
 
 class Allocator:
-    def __init__(self, allocated=20 * GIB, reserved=22 * GIB):
-        self.allocated = self.allocated_peak = allocated
-        self.reserved = self.reserved_peak = reserved
+    def __init__(self, allocated=20 * GIB):
+        self.allocated = self.peak = allocated
 
     def counters(self, device, *, reset=False):
         if reset:
-            self.allocated_peak, self.reserved_peak = self.allocated, self.reserved
-        return self.allocated, self.allocated_peak, self.reserved, self.reserved_peak
+            self.peak = self.allocated
+        return self.allocated, self.peak
 
     def spike(self, size):
-        self.allocated_peak = max(self.allocated_peak, self.allocated + size)
-        self.reserved = max(self.reserved, self.allocated + size)
-        self.reserved_peak = max(self.reserved_peak, self.reserved)
+        self.peak = max(self.peak, self.allocated + size)
 
 
 @pytest.fixture
@@ -57,7 +54,6 @@ def test_prediction_prefers_measurement_then_scales_then_estimates():
 
 def test_peak_survives_external_reset_and_ignores_earlier_work(allocator):
     allocator.spike(50 * GIB)
-    allocator.reserved = 22 * GIB
     sizes = StageWorkspace()
     run = SamplingRun(sizes, 10)
     run.begin("cuda", LOW, 30 * GIB)
@@ -70,15 +66,67 @@ def test_peak_survives_external_reset_and_ignores_earlier_work(allocator):
     assert sizes.records == {LOW: (30 * GIB, 11 * GIB)}
 
 
-def test_warm_pool_uses_live_tensor_peak(allocator):
-    allocator.reserved = 40 * GIB
-    sizes = StageWorkspace()
-    run = SamplingRun(sizes)
-    run.begin("cuda", LOW, 30 * GIB)
-    allocator.allocated_peak = 29 * GIB
+@pytest.mark.parametrize("trim,free,trims", [(False, 1, 0), (True, 1, 1), (True, 9, 0)])
+def test_tight_stage_returns_idle_pool_blocks(monkeypatch, allocator, trim, free, trims):
+    calls = []
+    monkeypatch.setattr(workspace.device_pressure, "snapshot", lambda device: dict(nvml_free=free, reusable=5))
+    monkeypatch.setattr(management, "soft_empty_cache", lambda: calls.append(1))
+    run = SamplingRun(StageWorkspace())
+    run.begin("cuda", LOW, 30, trim=trim)
     run.sample()
-    run.commit()
-    assert sizes.records[LOW][1] == 9 * GIB
+    assert len(calls) == trims
+
+
+class Base(torch.nn.Linear):
+    def memory_required(self, shape, cond_shapes=None):
+        return shape[0] * 14 * GIB
+
+    def extra_conds_shapes(self, **_):
+        return {}
+
+
+@pytest.fixture
+def h3():
+    model = ModelPatcher(Base(2, 2), torch.device("cuda"), torch.device("cpu"))
+    model.model_dtype = lambda: torch.bfloat16
+    return model
+
+
+def test_core_eviction_request_uses_the_known_workspace(monkeypatch, h3):
+    """Core's own preparation must not evict for its doubled batch estimate."""
+    sizes, shape, requests = StageWorkspace(), (1, 1, 100), []
+    sizes.record((False, None, shape, None), 14 * GIB, 16 * GIB)
+    monkeypatch.setattr(management, "load_models_gpu",
+                        lambda models, memory_required, **_: requests.append(memory_required))
+    monkeypatch.setattr(hybrid, "_reserve_prepared_sampling_memory", lambda *a, **k: None)
+    prepare = hybrid.make_prepare_sampling_memory_wrapper(SimpleNamespace(retain_buffers=True, workspace=sizes))
+    core = hybrid.comfy.sampler_helpers._prepare_sampling
+    core(h3, shape, {})
+    prepare(core, h3, shape, {}, {})
+    assert requests == [28 * GIB, 16 * GIB]
+
+
+def test_core_prepares_with_the_known_workspace(h3):
+    sizes = StageWorkspace()
+    state = SimpleNamespace(retain_buffers=True, workspace=sizes)
+    shape, seen = (1, 1, 100), []
+
+    def core(model, noise_shape, conds, **_):
+        seen.append(hybrid.comfy.sampler_helpers.estimate_memory(model, noise_shape, conds)[0])
+        raise RuntimeError("stop")
+
+    prepare = hybrid.make_prepare_sampling_memory_wrapper(state)
+    def call(**kwargs):
+        with pytest.raises(RuntimeError, match="stop"):
+            prepare(core, h3, shape, {}, {}, **kwargs)
+    call()
+    sizes.record((False, None, shape, None), 14 * GIB, 16 * GIB)
+    call()
+    sizes.record((False, None, shape, None), 14 * GIB, 60 * GIB)
+    call()
+    call(force_offload=True)
+    assert seen == [28 * GIB, 16 * GIB, 28 * GIB, 28 * GIB]
+    assert "memory_required" not in vars(h3.model)
 
 
 @pytest.mark.parametrize("error", [RuntimeError("interrupted"), torch.cuda.OutOfMemoryError("full")])
@@ -104,23 +152,22 @@ def test_missing_counters_keep_the_estimate(monkeypatch):
     assert not sizes.records
 
 
-def test_second_run_is_admitted_with_the_measured_size(monkeypatch, allocator):
+def test_second_run_is_admitted_with_the_measured_size(monkeypatch, allocator, h3):
     """Estimate first, measurement next. Neither target has a fixed allowance."""
-    model = ModelPatcher(torch.nn.Linear(2, 2), torch.device("cuda"), torch.device("cpu"))
-    model.model_dtype = lambda: torch.bfloat16
+    model = h3
     estimate, history, reserve = 14 * GIB, 8 * GIB, GIB // 2
     monkeypatch.setattr(hybrid, "_cuda_allocator_snapshot", lambda device=None: None)
     monkeypatch.setattr(hybrid, "_history_bytes", lambda *_: history)
     monkeypatch.setattr(management, "current_loaded_models", [])
     monkeypatch.setattr(management, "minimum_inference_memory", lambda: GIB)
     monkeypatch.setattr(management, "extra_reserved_memory", lambda: reserve)
-    monkeypatch.setattr(management, "get_free_memory", lambda device: estimate + reserve)
+    monkeypatch.setattr(management, "get_free_memory", lambda device: free[0])
     monkeypatch.setattr(management, "free_memory", lambda *a, **k: pytest.fail("Core eviction"))
-    monkeypatch.setattr(hybrid.comfy.sampler_helpers, "estimate_memory", lambda *_: (estimate, 0))
+    monkeypatch.setattr(hybrid.comfy.sampler_helpers, "estimate_memory", lambda *_: (2 * estimate, estimate))
     monkeypatch.setattr(hybrid.comfy.sampler_helpers, "get_additional_models", lambda *_: ([], 0))
-    targets = []
+    targets, free = [], [2 * estimate + reserve]
     monkeypatch.setattr(hybrid.device_pressure, "protect_workspace",
-                        lambda device, keep, target, *_: targets.append(target) or {})
+                        lambda device, keep, target, *_, credit_pool: targets.append((target, credit_pool)) or {})
     state = SimpleNamespace(retain_buffers=True, workspace=StageWorkspace())
     prepare = hybrid.make_prepare_sampling_memory_wrapper(state)
     outer = hybrid.make_outer_release_wrapper(state)
@@ -133,8 +180,9 @@ def test_second_run_is_admitted_with_the_measured_size(monkeypatch, allocator):
 
     for _ in range(2):
         outer(sample, None, None, None, torch.linspace(1, 0, 11))
+        free[0] = 11 * GIB + reserve
     assert active_run.get() is None
-    assert targets == [estimate + history + reserve, 11 * GIB + reserve]
+    assert targets == [(estimate + history + reserve, False), (11 * GIB + reserve, True)]
 
 
 def test_history_counts_only_fillable_slots():

@@ -23,21 +23,32 @@ max(Core minimum inference memory,
 
 The sampling estimate depends on resolution, length and conditioning. No fixed
 allowance is added. Once a stage of this model has completed, its measured
-workspace replaces the estimate if it is larger. Weight loading has already
+workspace replaces the estimate. Weight loading has already
 completed, so resident model bytes are not added again.
 
 ## Measured workspace
 
 VDN resets the CUDA peak counters at admission and reads them after each model
 evaluation. When a stage completes, it stores the peak above the admitted
-baseline for that stage, latent shape, step count and history use. If the
-allocator pool grew, pool growth counts, because it includes fragmentation.
+baseline for that stage, latent shape, step count and history use. Only live
+tensors count. Pool growth is not a need: the allocator keeps idle blocks while
+the device has room.
 
 The device-wide check uses the first available source:
 
 1. `measured`: the same stage completed before. References and text scale it.
 2. `scaled`: a smaller stage completed, scaled by the ratio of both estimates.
-3. `estimated`: Core's estimate plus the Spectrum history the steps can fill.
+3. `estimated`: Core's single-batch estimate plus the Spectrum history the
+   steps can fill.
+
+Core evicts models with an estimate for a doubled conditional batch. When the
+size is measured or scaled, VDN caps that estimate at the known workspace during
+Core's preparation. Otherwise Core would move idle weights before this check runs.
+
+With a known size, the device-wide check also counts the pool blocks that stay
+idle after a trim. In that case VDN trims the pool again after a model evaluation
+if it holds more idle bytes than the device has free. Fragmented blocks may still
+be unusable, so a tight fit can exceed physical memory for a short time.
 
 Measurements live with the applied VDN model and are lost when it is reloaded.
 Interrupted stages are not stored. An out-of-memory error clears all of them.

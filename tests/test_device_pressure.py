@@ -353,3 +353,26 @@ def test_disabled_check_only_reads_counters(monkeypatch, trace):
     result = dp.protect_workspace(GPU, (), 35 * G, runtime, False)
     assert result["status"] == "disabled"
     assert result.get("before") == (sample if trace else None)
+
+
+@pytest.mark.parametrize("credit,moves", [(True, []), (False, [1443 * 10**6])])
+def test_known_workspace_keeps_an_encoder_that_fits(monkeypatch, encoder, credit, moves):
+    # An idle pool hides the free memory until it is trimmed.
+    pool = SimpleNamespace(free=3114 * 10**6, reusable=15559 * 10**6)
+
+    def trim():
+        pool.free, pool.reusable = 15757 * 10**6 + sum(encoder.moves), 2909 * 10**6
+
+    monkeypatch.setattr(dp.mm, "soft_empty_cache", trim)
+    monkeypatch.setattr(dp, "snapshot", lambda dev: dict(
+        backend="cudaMallocAsync", nvml_free=pool.free, reusable=pool.reusable))
+    result = dp.protect_workspace(GPU, (), 17200 * 10**6, None, False, credit_pool=credit)
+    assert encoder.moves == moves
+    assert result["status"] == ("pool_recovered" if credit else "recovered")
+
+
+def test_pool_credit_moves_only_the_rest(monkeypatch, encoder):
+    monkeypatch.setattr(dp, "snapshot", lambda dev: dict(
+        backend="cudaMallocAsync", nvml_free=encoder.free, reusable=2*G + encoder.cached))
+    result = dp.protect_workspace(GPU, (), 30*G, None, False, credit_pool=True)
+    assert encoder.moves == [5*G] and result["status"] == "recovered"

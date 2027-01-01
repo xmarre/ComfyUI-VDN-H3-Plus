@@ -4,7 +4,10 @@ from __future__ import annotations
 import contextvars
 from dataclasses import dataclass
 
+import comfy.model_management as mm
 import torch
+
+from . import device_pressure
 
 active_run = contextvars.ContextVar("vdn_sampling_run", default=None)
 
@@ -17,8 +20,7 @@ def _counters(device, *, reset=False):
         if reset:
             torch.cuda.reset_peak_memory_stats(device)
         stats = torch.cuda.memory_stats(device)
-        return tuple(stats[f"{name}_bytes.all.{kind}"]
-                     for name in ("allocated", "reserved") for kind in ("current", "peak"))
+        return stats["allocated_bytes.all.current"], stats["allocated_bytes.all.peak"]
     except (RuntimeError, KeyError, AssertionError):
         return None
 
@@ -29,9 +31,8 @@ class _Stage:
     key: tuple
     basis: int
     allocated: int
-    reserved: int
-    allocated_peak: int = 0
-    reserved_peak: int = 0
+    trim: bool
+    peak: int = 0
 
 
 class SamplingRun:
@@ -42,12 +43,11 @@ class SamplingRun:
         self.steps = steps
         self.stage = None
 
-    def begin(self, device, key, basis):
+    def begin(self, device, key, basis, *, trim=False):
         self.commit()
         counters = _counters(device, reset=True)
         if counters is not None:
-            allocated, _, reserved, _ = counters
-            self.stage = _Stage(device, key, basis, allocated, reserved)
+            self.stage = _Stage(device, key, basis, counters[0], trim)
 
     def sample(self):
         """Keep the highest peak. Other tools can reset the allocator's own peak."""
@@ -58,18 +58,20 @@ class SamplingRun:
         if counters is None:
             self.stage = None
             return
-        stage.allocated_peak = max(stage.allocated_peak, counters[1])
-        stage.reserved_peak = max(stage.reserved_peak, counters[3])
+        stage.peak = max(stage.peak, counters[1])
+        if stage.trim:
+            # The admission counted on idle pool blocks. Return them when the
+            # device has less free memory than the pool holds idle.
+            current = device_pressure.snapshot(stage.device)
+            if current is not None and current["nvml_free"] < current["reusable"]:
+                mm.soft_empty_cache()
 
     def commit(self):
         stage, self.stage = self.stage, None
-        if stage is None or not stage.allocated_peak:
-            return
-        # Pool growth shows that idle blocks could not serve the stage, so it
-        # includes fragmentation. Without growth only live tensors are known.
-        peak = stage.reserved_peak if stage.reserved_peak > stage.reserved else stage.allocated_peak
-        if peak > stage.allocated:
-            self.workspace.record(stage.key, stage.basis, peak - stage.allocated)
+        # Count live tensors only. Pool growth also contains idle blocks that the
+        # allocator keeps while the device has room.
+        if stage is not None and stage.peak > stage.allocated:
+            self.workspace.record(stage.key, stage.basis, stage.peak - stage.allocated)
 
     def fail(self, error):
         self.stage = None
@@ -91,7 +93,7 @@ class StageWorkspace:
 
     def record(self, key, basis, used):
         known = self.records.pop(key, None)
-        # A stage that starts with warm scratch or a warm pool shows less growth.
+        # A stage that starts with warm scratch shows less growth.
         if known is not None and known[1] * basis > used * known[0]:
             basis, used = known
         self.records[key] = (basis, used)

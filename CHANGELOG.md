@@ -6,7 +6,7 @@
 
 - Release native RoPE views before output projection and reuse packed V with read-only grouped providers.
 
-- Size sampling admission from the measured workspace of completed stages, or from the estimate for the current resolution, length and steps. Remove the fixed 10 GiB allowance from both the allocator target and the device-wide check. The check then runs by default; `VDN_PHYSICAL_ADMISSION=0` disables it.
+- Size sampling admission, including Core's own model eviction, from the measured live tensors of completed stages, or from the estimate for the current resolution, length and steps. Remove the fixed 10 GiB allowance from both the allocator target and the device-wide check. The check then runs by default; `VDN_PHYSICAL_ADMISSION=0` disables it.
 
 - Add an optional device-wide workspace check for retained CUDA sampling, enabled with `VDN_PHYSICAL_ADMISSION=1`. A confirmed shortfall can trigger one partial offload of an idle H3 text encoder.
 
