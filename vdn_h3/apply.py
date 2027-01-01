@@ -48,6 +48,7 @@ import comfy.ops
 import comfy.model_management
 import comfy.patcher_extension
 import comfy.utils
+import comfy.weight_adapter
 
 from vdn_h3.curve_affine import find_curve_affine, project_curve_terms
 
@@ -256,6 +257,46 @@ def _owns_post_forward_output(module, hook) -> bool:
         return False
 
 
+def _returns_private_sum(adapter) -> bool:
+    """Whether a Core bypass adapter returns a tensor that nothing else holds.
+
+    The default is ``g(f(x) + h(x, f(x)))`` with an identity ``g``. Core's plain
+    LoRA may reuse its own projection for that sum instead. An override can keep
+    the result, also in a subclass or on the instance.
+    """
+    base, lora = comfy.weight_adapter.base, comfy.weight_adapter.lora
+    if not isinstance(adapter, base.WeightAdapterBase) or {"g", "bypass_forward"} & vars(adapter).keys():
+        return False
+    kind = type(adapter)
+    combine = kind.bypass_forward
+    if combine is base.WeightAdapterBase.bypass_forward:
+        module = base
+    elif kind is lora.LoRAAdapter:
+        module = lora
+    else:
+        return False
+    return (combine.__globals__ is vars(module)
+            and kind.g is base.WeightAdapterBase.g and kind.g.__globals__ is vars(base))
+
+
+def _module_forward(module):
+    """The module's own forward below any qualified runtime bypass adapters.
+
+    Every other replacement of the forward returns None, it may keep its result.
+    """
+    forward = module.forward
+    while getattr(forward, "__self__", None) is not module:
+        bypass = comfy.weight_adapter.bypass
+        replaced = bypass.BypassForwardHook._bypass_forward
+        hook = getattr(forward, "__self__", None)
+        if (type(hook) is not bypass.BypassForwardHook or hook.module is not module
+                or forward.__func__ is not replaced or replaced.__globals__ is not vars(bypass)
+                or not _returns_private_sum(hook.adapter)):
+            return None
+        forward = hook.original_forward
+    return forward
+
+
 def _qualifies_post_forward_output(module, hook) -> bool:
     dispatch_mode = getattr(
         getattr(torch.utils, "_python_dispatch", None),
@@ -272,7 +313,6 @@ def _qualifies_post_forward_output(module, hook) -> bool:
             or module._backward_hooks
             or module._backward_pre_hooks
             or module._compiled_call_impl is not None
-            or "forward" in vars(module)
             or dispatch_mode() is not None
             or function_mode() is not None):
         return False
@@ -280,9 +320,11 @@ def _qualifies_post_forward_output(module, hook) -> bool:
     for name in ("__call__", "_call_impl", "_wrapped_call_impl"):
         if getattr(getattr(module, name), "__func__", None) is not getattr(torch.nn.Module, name):
             return False
+    forward = _module_forward(module)
     for contract in _linear_forward_contracts():
         for name, expected in contract:
-            actual = getattr(getattr(module, name, None), "__func__", None)
+            method = forward if name == "forward" else getattr(module, name, None)
+            actual = getattr(method, "__func__", None)
             if (actual is None or actual.__code__ is not expected.__code__
                     or actual.__globals__ is not expected.__globals__):
                 break

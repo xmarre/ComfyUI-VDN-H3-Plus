@@ -10,7 +10,10 @@ from torch.nn import functional as F
 from torch.nn.modules.module import register_module_forward_hook
 from torch.utils._python_dispatch import TorchDispatchMode
 
+import comfy.model_management
 import comfy.ops
+from comfy.weight_adapter import LoKrAdapter, LoRAAdapter
+from comfy.weight_adapter.bypass import BypassForwardHook
 
 from vdn_h3 import apply
 
@@ -304,3 +307,132 @@ def test_custom_module_dispatch_does_not_qualify(monkeypatch):
         assert not plan._bounded_reported
     finally:
         handle.remove()
+
+
+def bypass(monkeypatch, module, adapter, strength):
+    monkeypatch.setattr(comfy.model_management, "get_torch_device", lambda: torch.device("cpu"))
+    hook = BypassForwardHook(module, adapter, multiplier=strength)
+    hook.inject()
+    return hook
+
+
+def lora(cls=LoRAAdapter):
+    return cls(set(), (torch.randn(6, 2), torch.randn(2, 4), 1.0, None, None, None))
+
+
+def lokr():
+    return LoKrAdapter(set(), (torch.randn(2, 2), torch.randn(3, 2), None, None, None, None, None, None, None))
+
+
+def linear(provider):
+    cls = {"torch": nn.Linear, "manual": comfy.ops.manual_cast.Linear,
+           "mixed": comfy.ops.mixed_precision_ops(compute_dtype=torch.float32).Linear}[provider]
+    module = cls(4, 6)
+    module.weight = nn.Parameter(torch.randn(6, 4), requires_grad=False)
+    module.bias = nn.Parameter(torch.randn(6), requires_grad=False)
+    return module
+
+
+@pytest.mark.parametrize("provider", ["torch", "manual", "mixed"])
+@pytest.mark.parametrize("adapters", [[lora], [lokr], [lora, lora], [lora, lokr, lora]])
+@pytest.mark.parametrize("mode", [torch.no_grad, torch.inference_mode])
+def test_runtime_bypass_adapters_keep_output_ownership(monkeypatch, provider, adapters, mode):
+    module, plan, x = setup(monkeypatch, linear(provider))
+    hooks = [bypass(monkeypatch, module, make(), 0.5 + i) for i, make in enumerate(adapters)]
+    source = x.clone()
+    with mode():
+        base = module(x).clone()
+        down, up, _ = plan._weights_for(x)
+        expected = base + F.linear(F.linear(x, down), up)
+        handle = module.register_forward_hook(plan)
+        actual = module(x)
+        assert plan._bounded_reported and not plan._bounded_fallback_reported
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+        # A second call starts from an unmodified base result.
+        torch.testing.assert_close(module(x), expected, rtol=1e-5, atol=1e-5)
+        assert torch.equal(x, source)
+        handle.remove()
+        for hook in reversed(hooks):
+            hook.eject()
+        assert apply._module_forward(module).__func__ is type(module).forward
+
+
+def retaining_g(saved):
+    def g(y):
+        saved.append((y, y.clone()))
+        return y
+    return g
+
+
+@pytest.mark.parametrize("kind", ["g", "class_g", "class_bypass", "bypass_forward", "wrapped_below", "wrapped_above",
+                                  "hook_subclass", "patched_hook", "caching_class", "cast"])
+def test_bypass_chain_with_an_observer_preserves_its_tensor(monkeypatch, kind):
+    saved = []
+
+    def caching(original):
+        def forward(*args, **kwargs):
+            out = original(*args, **kwargs)
+            saved.append((out, out.clone()))
+            return out
+        return forward
+
+    class Caching(nn.Linear):
+        def forward(self, x):
+            return caching(super().forward)(x)
+
+    class RetainingAdapter(LoRAAdapter):
+        def g(self, y):
+            return retaining_g(saved)(y)
+
+    class RetainingHook(BypassForwardHook):
+        def _bypass_forward(self, x):
+            return caching(super()._bypass_forward)(x)
+
+    module = {"caching_class": Caching(4, 6), "cast": linear("manual")}.get(kind) or nn.Linear(4, 6)
+    module, plan, x = setup(monkeypatch, module)
+    adapter = lora(RetainingAdapter if kind == "class_g" else LoRAAdapter)
+    if kind == "g":
+        adapter.g = retaining_g(saved)
+    if kind == "bypass_forward":
+        adapter.bypass_forward = lambda forward, x: caching(forward)(x)
+    if kind in ("bypass_forward", "class_bypass"):
+        monkeypatch.setattr(LoRAAdapter, "bypass_forward", lambda self, forward, x: caching(forward)(x))
+    if kind == "cast":
+        module.forward_comfy_cast_weights = caching(module.forward_comfy_cast_weights)
+    if kind == "wrapped_below":
+        module.forward = caching(module.forward)
+    if kind == "patched_hook":
+        monkeypatch.setattr(BypassForwardHook, "_bypass_forward",
+                            lambda self, x, original=BypassForwardHook._bypass_forward: caching(original)(self, x))
+    if kind == "hook_subclass":
+        monkeypatch.setattr(comfy.model_management, "get_torch_device", lambda: torch.device("cpu"))
+        RetainingHook(module, adapter, multiplier=0.5).inject()
+    else:
+        bypass(monkeypatch, module, adapter, 0.5)
+    if kind == "wrapped_above":
+        module.forward = caching(module.forward)
+    with torch.no_grad():
+        base = module(x).clone()
+        saved.clear()
+        down, up, _ = plan._weights_for(x)
+        expected = base + F.linear(F.linear(x, down), up)
+        module.register_forward_hook(plan)
+        torch.testing.assert_close(module(x), expected, rtol=1e-5, atol=1e-5)
+    assert saved and all(torch.equal(tensor, snapshot) for tensor, snapshot in saved)
+    assert plan._bounded_fallback_reported and not plan._bounded_reported
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_missing_bypass_api_only_affects_replaced_forwards(monkeypatch, wrapped):
+    module, plan, x = setup(monkeypatch)
+    if wrapped:
+        bypass(monkeypatch, module, lora(), 0.5)
+    module.register_forward_hook(plan)
+    monkeypatch.delattr(comfy.weight_adapter.bypass, "BypassForwardHook")
+    with torch.no_grad():
+        if wrapped:
+            # The hook's own code is unaffected, only its qualification is.
+            assert not apply._owns_post_forward_output(module, plan)
+        else:
+            module(x)
+            assert plan._bounded_reported and not plan._bounded_fallback_reported

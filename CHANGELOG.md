@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Report device memory counters during H3 lifecycle tracing without changing model residency.
+- Keep bounded accumulation of large VDN LoRA residuals on layers that also run Core runtime bypass adapters.
 
 ## v1.5.11 — 2026-10-21
 
