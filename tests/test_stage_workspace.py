@@ -69,14 +69,14 @@ def test_peak_survives_external_reset_and_ignores_earlier_work(allocator):
     assert sizes.records == {LOW: (30 * GIB, 11 * GIB)}
 
 
-@pytest.mark.parametrize("before,idle,expected", [
-    (0, 0, 0),  # the live tensors fill the pool
-    (0, 4, 4),  # the pool grew past them
-    (20, 0, 0),  # a large pool from earlier work did not grow
-    (8, 4, 4),  # partly reused, then grown
-    (13, 4, 2),  # earlier idle blocks are not a need
+@pytest.mark.parametrize("before,idle,expected,reused", [
+    (0, 0, 0, 0),  # the live tensors fill the pool
+    (0, 4, 4, 0),  # the pool grew past them
+    (20, 0, 0, 11),  # a large pool from earlier work did not grow
+    (8, 4, 4, 8),  # partly reused, then grown
+    (13, 4, 2, 11),  # earlier idle blocks are not a need
 ])
-def test_pool_growth_counts_only_what_the_stage_added(allocator, before, idle, expected):
+def test_pool_growth_counts_only_what_the_stage_added(allocator, before, idle, expected, reused):
     allocator.pool += before * GIB
     sizes = StageWorkspace()
     run = SamplingRun(sizes)
@@ -85,10 +85,12 @@ def test_pool_growth_counts_only_what_the_stage_added(allocator, before, idle, e
     run.sample()
     run.commit()
     assert sizes.records[LOW] == (30 * GIB, 11 * GIB)
-    assert sizes.pool(LOW) == expected * GIB
-    assert sizes.pool(HIGH) == 0
+    assert sizes.pool(LOW, 30 * GIB) == (expected * GIB, reused * GIB)
+    # Another size inherits the scaled growth, but no reuse of idle blocks.
+    assert sizes.pool(HIGH, 60 * GIB) == (2 * expected * GIB, 0)
+    assert sizes.pool(HIGH, 29 * GIB) == (0, 0)
     sizes.clear()
-    assert sizes.pool(LOW) == 0
+    assert sizes.pool(LOW, 30 * GIB) == (0, 0)
 
 
 @pytest.mark.parametrize("trim,free,trims", [(False, 1, 0), (True, 1, 1), (True, 9, 0)])
@@ -192,7 +194,7 @@ def test_second_run_is_admitted_with_the_measured_size(monkeypatch, allocator, h
     monkeypatch.setattr(hybrid.comfy.sampler_helpers, "get_additional_models", lambda *_: ([], 0))
     targets, free = [], [2 * estimate + reserve]
     monkeypatch.setattr(hybrid.device_pressure, "protect_workspace",
-                        lambda device, keep, target, *_, credit_pool: targets.append((target, credit_pool)) or {})
+                        lambda device, keep, target, *_, pool_credit: targets.append((target, pool_credit)) or {})
     state = SimpleNamespace(retain_buffers=True, workspace=StageWorkspace())
     prepare = hybrid.make_prepare_sampling_memory_wrapper(state)
     outer = hybrid.make_outer_release_wrapper(state)
@@ -207,7 +209,7 @@ def test_second_run_is_admitted_with_the_measured_size(monkeypatch, allocator, h
         outer(sample, None, None, None, torch.linspace(1, 0, 11))
         free[0] = 11 * GIB + reserve
     assert active_run.get() is None
-    assert targets == [(estimate + history + reserve, False), (14 * GIB + reserve, True)]
+    assert targets == [(estimate + history + reserve, 0), (14 * GIB + reserve, 0)]
 
 
 def test_history_counts_only_fillable_slots():

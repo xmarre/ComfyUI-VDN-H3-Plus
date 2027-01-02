@@ -581,9 +581,10 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
     known = demand_source != "estimated"
     required = max(minimum, (demand if known else memory_required + inference_memory) + reserve)
     # Core counts idle pool blocks as free. The device does not, so its target
-    # includes the blocks that this stage could not reuse last time.
-    idle = workspace.pool(key) if demand_source == "measured" else 0
-    physical_target = max(minimum, demand + idle + reserve)
+    # includes the expected pool growth above the live tensors. Idle blocks
+    # offset it only as far as an earlier run of this stage reused them.
+    idle, reusable = (0, 0) if workspace is None else workspace.pool(key, basis)
+    physical_target = max(minimum, demand + idle + device_pressure.shared_reserve())
 
     required_models = dict.fromkeys([model, *additional_models])
     for required_model in tuple(required_models):
@@ -649,7 +650,7 @@ def _reserve_prepared_sampling_memory(model, noise_shape, conds, additional_mode
     if free_after >= required:
         pressure = device_pressure.protect_workspace(
             device, keep_loaded, physical_target,
-            runtime, reclaimed_scratch is not None, credit_pool=known,
+            runtime, reclaimed_scratch is not None, pool_credit=reusable,
         )
         pressure.update(history_bytes=history_bytes, demand_bytes=demand, demand_source=demand_source,
                         pool_bytes=idle)

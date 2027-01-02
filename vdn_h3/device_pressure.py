@@ -84,6 +84,19 @@ def snapshot(device):
         return None
 
 
+def shared_reserve():
+    """Return Core's reserve for other applications on this device.
+
+    Under WSL the device also serves the Windows desktop, but Core applies its
+    smaller Linux reserve. Use Core's Windows value unless the user set one.
+    """
+    reserve = mm.extra_reserved_memory()
+    is_wsl = getattr(mm, "is_wsl", None)
+    if callable(is_wsl) and is_wsl() and getattr(mm.args, "reserve_vram", None) is None:
+        return max(reserve, (700 if mm.total_vram > 15 * 1024 else 600) * 1024 * 1024)
+    return reserve
+
+
 def _available(sample):
     # cudaMallocAsync reports pool slack, not how much of a future sequence
     # of large allocations can actually reuse it across streams. Count that
@@ -127,11 +140,11 @@ def _offload_margin(encoder):
     return margin + largest + max(0, staged - buffer)
 
 
-def protect_workspace(device, protected, workspace, runtime, already_reclaimed, *, credit_pool=False):
+def protect_workspace(device, protected, workspace, runtime, already_reclaimed, *, pool_credit=0):
     """Best-effort physical margin. Keep Core's independent allocator admission mandatory.
 
-    ``credit_pool`` counts the blocks that stay idle after a trim. Use it when
-    ``workspace`` is a measured size of live tensors.
+    ``pool_credit`` is the largest number of idle pool bytes that may count as
+    available after a trim. Use the bytes that an earlier run of this stage reused.
     """
     if not enabled():
         result = {"status": "disabled"}
@@ -170,9 +183,9 @@ def protect_workspace(device, protected, workspace, runtime, already_reclaimed, 
             result["status"] = "unavailable"
             return result
         deficit = workspace - _available(current)
-        if deficit > 0 and credit_pool:
-            result["pool_credit"] = current["reusable"]
-            deficit -= current["reusable"]
+        if deficit > 0 and pool_credit > 0:
+            result["pool_credit"] = min(pool_credit, current["reusable"])
+            deficit -= result["pool_credit"]
         if deficit <= 0:
             result["status"] = "pool_recovered"
             return result
@@ -242,6 +255,6 @@ def protect_workspace(device, protected, workspace, runtime, already_reclaimed, 
     result.update(moved=moved, encoder_after=encoder.loaded_size(),
                   after=after, status="offload_error" if "error" in result
                   else "recovered" if after and _available(after) + (
-                      after["reusable"] if "pool_credit" in result else 0) >= workspace
+                      min(pool_credit, after["reusable"])) >= workspace
                   else "unconfirmed" if after is None else "shortfall")
     return result

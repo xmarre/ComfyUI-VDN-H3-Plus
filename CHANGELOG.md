@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Stop counting idle pool blocks as available for a stage size that has not run yet, and scale the measured pool growth to that size. The first larger stage could otherwise exceed device memory. Use Core's Windows reserve for the device-wide check under WSL.
+
 - Keep the originals of VDN's patched fused INT8 `fc2` weights in host memory. With `--highvram` they occupied the GPU a second time.
 
 - Include the pool growth of a measured stage in the device-wide check. Live tensors alone understated the physical need, so sampling could exceed device memory.

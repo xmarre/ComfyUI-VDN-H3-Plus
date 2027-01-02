@@ -81,8 +81,8 @@ class SamplingRun:
         # needed no more than the live tensors. Idle blocks from before the stage
         # are not part of its need.
         grown = max(0, stage.pool_peak - stage.pool)
-        self.workspace.record_pool(stage.key, max(0, min(
-            grown, stage.pool_peak - stage.allocated - used)))
+        idle = max(0, min(grown, stage.pool_peak - stage.allocated - used))
+        self.workspace.record_pool(stage.key, idle, max(0, used + idle - grown))
 
     def fail(self, error):
         self.stage = None
@@ -114,13 +114,32 @@ class StageWorkspace:
             self.pools.pop(next(iter(self.records)), None)
             self.records.pop(next(iter(self.records)))
 
-    def record_pool(self, key, idle):
-        """Keep the pool bytes that the latest run of a stage held above its live peak."""
-        self.pools[key] = idle
+    def record_pool(self, key, idle, reused=0):
+        """Keep the pool use of the latest run of a stage.
 
-    def pool(self, key):
-        """Return those bytes for a measured stage. Other sizes are estimates already."""
-        return self.pools.get(key, 0) if key in self.records else 0
+        ``idle`` is the pool growth above the live peak. ``reused`` is the part of
+        the need that blocks from before the stage covered.
+        """
+        self.pools[key] = (idle, reused)
+
+    def _scaled_from(self, key, basis):
+        # Fixed costs make scaling an overestimate for larger stages only.
+        return next((other for other, (size, _) in reversed(self.records.items())
+                     if other[0] == key[0] and size <= basis), None)
+
+    def pool(self, key, basis):
+        """Return the pool growth above the live peak, and the reusable idle bytes.
+
+        Blocks that fit one size can be useless for another, so only a run of the
+        same stage shows how much idle pool the next run can reuse.
+        """
+        if key in self.records:
+            return self.pools.get(key, (0, 0))
+        source = self._scaled_from(key, basis)
+        if source is None:
+            return 0, 0
+        size = self.records[source][0]
+        return self.pools.get(source, (0, 0))[0] * basis // max(1, size), 0
 
     def predict(self, key, basis):
         """Return bytes and their source. ``basis`` is the estimate for this stage.
@@ -132,8 +151,8 @@ class StageWorkspace:
         if known is not None:
             # References and text change the sequence length without changing the key.
             return max(known[1], known[1] * basis // known[0]), "measured"
-        for other, (size, used) in reversed(self.records.items()):
-            # Fixed costs make this an overestimate for larger stages only.
-            if other[0] == key[0] and size <= basis:
-                return used * basis // size, "scaled"
+        source = self._scaled_from(key, basis)
+        if source is not None:
+            size, used = self.records[source]
+            return used * basis // size, "scaled"
         return basis, "estimated"

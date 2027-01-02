@@ -36,7 +36,7 @@ counts live tensors only, because Core treats idle pool blocks as free.
 The pool can grow past the live peak when its idle blocks do not fit the next
 allocation. VDN stores that growth separately and adds it to the device-wide
 target of the same stage (`pool_bytes`). Idle blocks from before the stage do not
-count. Scaled and estimated sizes do not include pool growth.
+count. A scaled size also scales this growth. An estimated size does not include it.
 
 The device-wide check uses the first available source:
 
@@ -49,11 +49,12 @@ Core evicts models with an estimate for a doubled conditional batch. When the
 size is measured or scaled, VDN caps that estimate at the known workspace during
 Core's preparation. Otherwise Core would move idle weights before this check runs.
 
-With a known size, the device-wide check also counts the pool blocks that stay
-idle after a trim. In that case VDN trims the pool again after a model evaluation
-if it holds more idle bytes than the device has free. Fragmented blocks may still
-be unusable, so the first run at a size can exceed physical memory for a short
-time if the device is almost full.
+Idle blocks that remain after a trim can be unusable for a new size, because
+their sizes do not fit its allocations. The device-wide check therefore counts
+them only for a measured stage, and only up to the bytes that its latest run
+reused (`pool_credit`). Scaled and estimated sizes need the whole workspace as
+free device memory. When a stage relies on idle blocks, VDN trims the pool again
+after a model evaluation if it holds more idle bytes than the device has free.
 
 Measurements live with the applied VDN model and are lost when it is reloaded.
 Interrupted stages are not stored. An out-of-memory error clears all of them.
@@ -105,11 +106,16 @@ buffers use the original delegate path.
 ## Device-wide workspace check
 
 After the allocator target passes, retained CUDA sampling compares the
-workspace above, plus Core's reserved memory, with UUID-matched NVML free bytes
+workspace above, plus a reserve for other applications, with UUID-matched NVML free bytes
 and backend-specific allocator credit. CUDA free bytes never enter the NVML
 sum. NVML cannot establish a process residency budget or guarantee that a
 later allocation will fit. Set `VDN_PHYSICAL_ADMISSION=0` to disable the check.
 Lifecycle tracing then still records the device counters.
+
+The reserve is Core's `extra_reserved_memory`. Under WSL, the Windows desktop
+uses the same device, but Core applies its Linux value there. The device-wide
+check then uses Core's Windows value, unless `--reserve-vram` is set. Core's own
+target does not change.
 
 The native allocator credit excludes active and inactive split bytes.
 With `cudaMallocAsync`, the device check uses NVML free bytes alone
