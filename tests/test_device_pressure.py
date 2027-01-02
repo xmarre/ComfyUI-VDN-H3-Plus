@@ -14,7 +14,7 @@ GPU = torch.device("cuda:1")
 
 @pytest.fixture(autouse=True)
 def enabled(monkeypatch):
-    monkeypatch.setenv("VDN_PHYSICAL_ADMISSION", "1")
+    monkeypatch.delenv("VDN_PHYSICAL_ADMISSION", raising=False)
 
 
 def test_lookup_uses_cuda_uuid_and_balances_init(monkeypatch):
@@ -67,7 +67,7 @@ def test_accounting(monkeypatch, backend):
     stats = {"reserved_bytes.all.current": 45 * G, "allocated_bytes.all.current": 40 * G,
              "active_bytes.all.current": 42 * G, "inactive_split_bytes.all.current": G}
     monkeypatch.setattr(torch.cuda, "memory_stats", lambda dev: stats)
-    assert dp._available(dp.snapshot(GPU)) == 25 * G
+    assert dp._available(dp.snapshot(GPU)) == (23 if backend == "cudaMallocAsync" else 25) * G
     info.total = 120 * G
     assert dp.snapshot(GPU) is None
     info.total = 96 * G
@@ -221,7 +221,8 @@ def core_encoder(monkeypatch):
     size = patcher.loaded_size()
     monkeypatch.setattr(dp, "snapshot", lambda dev: dict(nvml_free=size - patcher.loaded_size(), reusable=0))
     yield patcher
-    entry.model_finalizer.detach()
+    if entry.model_finalizer is not None:
+        entry.model_finalizer.detach()
 
 
 def protect_core(workspace):
@@ -275,13 +276,74 @@ def test_interrupted_core_offload_leaves_a_loadable_encoder(monkeypatch, core_en
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("value", [None, "", "0"])
+def test_retained_target_when_allocator_and_device_disagree(monkeypatch, encoder):
+    workspace = 15676168400
+    target = workspace + 10 * G
+    nvml, cuda, reusable = 20002992128, 21619994624, 4886271040
+    assert workspace < nvml + reusable < target < cuda + reusable
+    encoder.free = nvml
+    monkeypatch.setattr(dp, "snapshot", lambda dev: dict(
+        nvml_free=encoder.free, cuda_free=cuda, reusable=reusable + encoder.cached))
+    result = dp.protect_workspace(GPU, (), target, None, False)
+    assert result["status"] == "recovered"
+    assert encoder.moves == [target - nvml - reusable]
+    assert dp.protect_workspace(GPU, (), target, None, False)["status"] == "sufficient"
+    assert encoder.trims == 1
+
+
+def test_async_requires_driver_headroom_after_encoder_move(monkeypatch, encoder):
+    target = 26413586640
+    encoder.free = 19980509184
+    idle = 5115874408
+    monkeypatch.setattr(dp, "snapshot", lambda dev: dict(
+        backend="cudaMallocAsync", nvml_free=encoder.free, reusable=idle + encoder.cached))
+    result = dp.protect_workspace(GPU, (), target, None, False)
+    assert encoder.moves == [6433077456] and encoder.trims == 2
+    assert result["supply"] == "nvml_only" and result["status"] == "recovered"
+    assert dp._available(dict(backend="cudaMallocAsync", nvml_free=23805714432,
+                              reusable=2798226392)) < target
+
+
+@pytest.mark.parametrize("release", [True, False])
+def test_warm_async_pool_must_return_capacity_before_credit(monkeypatch, encoder, release):
+    encoder.cached = 10*G if release else 0
+    monkeypatch.setattr(dp, "snapshot", lambda dev: dict(
+        backend="cudaMallocAsync", nvml_free=encoder.free, reusable=10*G))
+    result = check()
+    assert result["status"] == ("pool_recovered" if release else "recovered")
+    assert encoder.moves == ([] if release else [7*G])
+    assert encoder.trims == (1 if release else 2)
+
+
+def test_async_full_idle_offload_and_reload(monkeypatch, core_encoder):
+    patcher = core_encoder
+    size = patcher.loaded_size()
+    other = SimpleNamespace(model=object(), device=torch.device("cpu"), currently_used=False)
+    dp.mm.current_loaded_models.append(other)
+    monkeypatch.setattr(dp, "snapshot", lambda dev: dict(
+        backend="cudaMallocAsync", nvml_free=size - patcher.loaded_size(), reusable=0))
+    result = protect_core(2 * size)
+    assert result["full_offload"] and result["moved"] == size
+    assert result["status"] == "shortfall" and result["encoder_after"] == 0
+    assert dp.mm.current_loaded_models == [other]
+    entry = dp.mm.LoadedModel(patcher)
+    entry.model_load()
+    assert patcher.loaded_size() == size
+    entry.model_unload()
+
+
+def test_async_full_offload_obeys_host_budget(monkeypatch, encoder):
+    encoder.host = 8 * G
+    encoder.free = 5 * G
+    monkeypatch.setattr(dp, "snapshot", lambda dev: dict(
+        backend="cudaMallocAsync", nvml_free=encoder.free, reusable=0))
+    result = check()
+    assert "full_offload" not in result and encoder.moves == [7 * G]
+
+
 @pytest.mark.parametrize("trace", [False, True])
-def test_default_keeps_every_model_and_only_reads_counters(monkeypatch, value, trace):
-    if value is None:
-        monkeypatch.delenv("VDN_PHYSICAL_ADMISSION")
-    else:
-        monkeypatch.setenv("VDN_PHYSICAL_ADMISSION", value)
+def test_disabled_check_only_reads_counters(monkeypatch, trace):
+    monkeypatch.setenv("VDN_PHYSICAL_ADMISSION", "0")
     monkeypatch.setenv("H3_LIFECYCLE_TRACE", "1" if trace else "0")
     sample = {"nvml_free": 0}
     monkeypatch.setattr(dp, "snapshot", lambda device: sample)
@@ -291,3 +353,55 @@ def test_default_keeps_every_model_and_only_reads_counters(monkeypatch, value, t
     result = dp.protect_workspace(GPU, (), 35 * G, runtime, False)
     assert result["status"] == "disabled"
     assert result.get("before") == (sample if trace else None)
+
+
+@pytest.mark.parametrize("credit,moves", [(2909 * 10**6, []), (10**9, [443 * 10**6]), (0, [1443 * 10**6])])
+def test_known_workspace_keeps_an_encoder_that_fits(monkeypatch, encoder, credit, moves):
+    # An idle pool hides the free memory until it is trimmed.
+    pool = SimpleNamespace(free=3114 * 10**6, reusable=15559 * 10**6)
+
+    def trim():
+        pool.free, pool.reusable = 15757 * 10**6 + sum(encoder.moves), 2909 * 10**6
+
+    monkeypatch.setattr(dp.mm, "soft_empty_cache", trim)
+    monkeypatch.setattr(dp, "snapshot", lambda dev: dict(
+        backend="cudaMallocAsync", nvml_free=pool.free, reusable=pool.reusable))
+    result = dp.protect_workspace(GPU, (), 17200 * 10**6, None, False, pool_credit=credit)
+    assert encoder.moves == moves
+    assert result["status"] == ("recovered" if moves else "pool_recovered")
+
+
+def test_pool_credit_moves_only_the_rest(monkeypatch, encoder):
+    monkeypatch.setattr(dp, "snapshot", lambda dev: dict(
+        backend="cudaMallocAsync", nvml_free=encoder.free, reusable=2*G + encoder.cached))
+    result = dp.protect_workspace(GPU, (), 30*G, None, False, pool_credit=2*G)
+    assert encoder.moves == [5*G] and result["status"] == "recovered"
+
+
+def test_larger_stage_fits_when_the_pool_cannot_reuse_idle_blocks(monkeypatch, encoder):
+    """The first larger stage scales a smaller one and reuses none of its idle blocks."""
+    from vdn_h3.workspace import StageWorkspace
+
+    smaller, larger = (True, "high", 1), (True, "high", 2)
+    sizes = StageWorkspace()
+    sizes.record(smaller, 30*G, 16*G)
+    sizes.record_pool(smaller, G // 2, 6*G)
+    demand, source = sizes.predict(larger, 40*G)
+    growth, credit = sizes.pool(larger, 40*G)
+    assert source == "scaled" and credit == 0
+    encoder.free, idle = 19*G, int(2.7*G)
+    monkeypatch.setattr(dp, "snapshot", lambda dev: dict(
+        backend="cudaMallocAsync", nvml_free=encoder.free, reusable=idle + encoder.cached))
+    dp.protect_workspace(GPU, (), demand + growth, None, False, pool_credit=credit)
+    # The pool grows by the whole need, because no idle block fits.
+    assert encoder.free >= demand + growth
+
+
+@pytest.mark.parametrize("wsl,total,user,expected", [
+    (False, 24000, None, 400), (True, 24000, None, 700), (True, 12000, None, 600), (True, 24000, 0.25, 400)])
+def test_shared_device_reserve(monkeypatch, wsl, total, user, expected):
+    monkeypatch.setattr(dp.mm, "is_wsl", lambda: wsl)
+    monkeypatch.setattr(dp.mm, "total_vram", total)
+    monkeypatch.setattr(dp.mm.args, "reserve_vram", user)
+    monkeypatch.setattr(dp.mm, "extra_reserved_memory", lambda: 400 << 20)
+    assert dp.shared_reserve() == expected << 20

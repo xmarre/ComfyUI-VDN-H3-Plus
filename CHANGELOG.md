@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Stop counting idle pool blocks as available for a stage size that has not run yet, and scale the measured pool growth to that size. The first larger stage could otherwise exceed device memory. Use Core's Windows reserve for the device-wide check under WSL.
+
+- Keep the originals of VDN's patched fused INT8 `fc2` weights in host memory. With `--highvram` they occupied the GPU a second time.
+
+- Include the pool growth of a measured stage in the device-wide check. Live tensors alone understated the physical need, so sampling could exceed device memory.
+
+- Allow Core to fully offload an idle H3 text encoder when the async allocator faces a physical deficit at least as large as its remaining weights and host headroom permits.
+
+- Release native RoPE views before output projection and reuse packed V with read-only grouped providers.
+
+- Size sampling admission, including Core's own model eviction, from the measured live tensors of completed stages, or from the estimate for the current resolution, length and steps. Remove the fixed 10 GiB allowance from both the allocator target and the device-wide check. The check then runs by default; `VDN_PHYSICAL_ADMISSION=0` disables it.
+
 - Add an optional device-wide workspace check for retained CUDA sampling, enabled with `VDN_PHYSICAL_ADMISSION=1`. A confirmed shortfall can trigger one partial offload of an idle H3 text encoder.
 
 ## v1.5.11 — 2026-10-21

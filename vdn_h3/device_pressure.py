@@ -15,8 +15,7 @@ _log = logging.getLogger("comfy.vdn")
 
 
 def enabled():
-    # Opt-in: moving an idle encoder off the device makes the next text encoding reload it.
-    return os.environ.get("VDN_PHYSICAL_ADMISSION") == "1"
+    return os.environ.get("VDN_PHYSICAL_ADMISSION") != "0"
 
 
 def tracing():
@@ -85,7 +84,25 @@ def snapshot(device):
         return None
 
 
+def shared_reserve():
+    """Return Core's reserve for other applications on this device.
+
+    Under WSL the device also serves the Windows desktop, but Core applies its
+    smaller Linux reserve. Use Core's Windows value unless the user set one.
+    """
+    reserve = mm.extra_reserved_memory()
+    is_wsl = getattr(mm, "is_wsl", None)
+    if callable(is_wsl) and is_wsl() and getattr(mm.args, "reserve_vram", None) is None:
+        return max(reserve, (700 if mm.total_vram > 15 * 1024 else 600) * 1024 * 1024)
+    return reserve
+
+
 def _available(sample):
+    # cudaMallocAsync reports pool slack, not how much of a future sequence
+    # of large allocations can actually reuse it across streams. Count that
+    # slack in Core admission only. NVML sees it once the driver releases it.
+    if sample.get("backend") == "cudaMallocAsync":
+        return sample["nvml_free"]
     return sample["nvml_free"] + sample["reusable"]
 
 
@@ -109,8 +126,8 @@ def _encoder(device, protected):
     return None
 
 
-def _offload_budget(encoder, resident, host):
-    """Largest request whose rounding cannot cross the encoder or host margin.
+def _offload_margin(encoder):
+    """Reserved space for module rounding and buffer growth.
 
     Core stops after the module that crosses the request, and adds the growth
     of its transfer buffer to the request.
@@ -120,11 +137,15 @@ def _offload_budget(encoder, resident, host):
     staged = max((cost for cost, *_ in modules), default=0) + mm.NUM_STREAMS * largest
     buffer = encoder.model.model_offload_buffer_memory
     margin = max(mm.minimum_inference_memory(), buffer)
-    return min(resident, host) - margin - largest - max(0, staged - buffer)
+    return margin + largest + max(0, staged - buffer)
 
 
-def protect_workspace(device, protected, workspace, runtime, already_reclaimed):
-    """Best-effort physical margin. Keep Core's independent allocator admission mandatory."""
+def protect_workspace(device, protected, workspace, runtime, already_reclaimed, *, pool_credit=0):
+    """Best-effort physical margin. Keep Core's independent allocator admission mandatory.
+
+    ``pool_credit`` is the largest number of idle pool bytes that may count as
+    available after a trim. Use the bytes that an earlier run of this stage reused.
+    """
     if not enabled():
         result = {"status": "disabled"}
         if tracing():
@@ -133,7 +154,9 @@ def protect_workspace(device, protected, workspace, runtime, already_reclaimed):
     before = snapshot(device)
     if before is None:
         return {"status": "unavailable"}
-    result = dict(before=before, workspace=workspace, status="sufficient")
+    result = dict(before=before, workspace=workspace, status="sufficient",
+                  available_before=_available(before),
+                  supply="nvml_only" if before.get("backend") == "cudaMallocAsync" else "nvml_plus_reusable")
     if _available(before) >= workspace:
         return result
     if runtime is not None and not already_reclaimed:
@@ -150,6 +173,23 @@ def protect_workspace(device, protected, workspace, runtime, already_reclaimed):
     deficit = workspace - _available(current)
     if deficit <= 0:
         return result
+    # Return the idle pool first. Otherwise its bytes would be replaced by
+    # encoder weights that did not have to move.
+    if current.get("backend") == "cudaMallocAsync" and current["reusable"] > 0:
+        mm.soft_empty_cache()
+        current = snapshot(device)
+        result["after_pool_trim"] = current
+        if current is None or current.get("backend") != "cudaMallocAsync":
+            result["status"] = "unavailable"
+            return result
+        deficit = workspace - _available(current)
+        if deficit > 0 and pool_credit > 0:
+            result["pool_credit"] = min(pool_credit, current["reusable"])
+            deficit -= result["pool_credit"]
+        if deficit <= 0:
+            result["status"] = "pool_recovered"
+            return result
+    result["deficit"] = deficit
     encoder = _encoder(device, protected)
     if encoder is None:
         result["status"] = "no_idle_encoder"
@@ -164,29 +204,48 @@ def protect_workspace(device, protected, workspace, runtime, already_reclaimed):
     # A finite partial unload cannot fall through LoadedModel.model_unload to
     # a full detach.
     try:
-        request = min(deficit, _offload_budget(encoder, resident, host))
+        margin = _offload_margin(encoder)
+        request = min(deficit, min(host, resident) - margin)
     except (AttributeError, TypeError, ValueError):
         result["status"] = "unknown_module_budget"
         return result
-    if request <= 0:
+    # A partial request must leave space for the transfer buffer and
+    # module rounding. If even the whole idle encoder cannot close the
+    # physical gap, Core can offload it directly without that GPU reserve.
+    full = (current.get("backend") == "cudaMallocAsync" and resident > 0
+            and deficit >= resident and host >= resident + margin)
+    if not full and request <= 0:
         result["status"] = "limited"
         return result
     # Do not act on a binding that changed while checking the host budget.
     if _encoder(device, protected) is not encoder or encoder.loaded_size() != resident:
         result["status"] = "changed"
         return result
-    result["requested"] = request
-    try:
-        moved = encoder.partially_unload(encoder.offload_device, request)
-    except Exception as exc:
-        # Core commits its residency count after the last module. An interrupted
-        # move leaves a layer split across devices that the next load would skip,
-        # so return the whole encoder to its offload device as Core does when a
-        # partial load fails. An encoder that cannot be detached is unusable.
-        _log.warning("[vdn] text encoder offload failed, detaching it: %s: %s", type(exc).__name__, exc)
-        encoder.detach()
+    if full:
+        entries = [item for item in mm.current_loaded_models if item.model is encoder]
+        if len(entries) != 1 or not callable(getattr(entries[0], "model_unload", None)):
+            result["status"] = "changed"
+            return result
+        entry = entries[0]
+        result.update(requested=resident, full_offload=True)
+        if not entry.model_unload():
+            raise RuntimeError("Core did not complete the idle encoder offload")
+        # Match Core's removal by identity. Detach callbacks can reorder entries.
+        mm.current_loaded_models[:] = [item for item in mm.current_loaded_models if item is not entry]
         moved = resident
-        result["error"] = type(exc).__name__
+    else:
+        result["requested"] = request
+        try:
+            moved = encoder.partially_unload(encoder.offload_device, request)
+        except Exception as exc:
+            # Core commits its residency count after the last module. An interrupted
+            # move leaves a layer split across devices that the next load would skip,
+            # so return the whole encoder to its offload device as Core does when a
+            # partial load fails. An encoder that cannot be detached is unusable.
+            _log.warning("[vdn] text encoder offload failed, detaching it: %s: %s", type(exc).__name__, exc)
+            encoder.detach()
+            moved = resident
+            result["error"] = type(exc).__name__
     # The weights are in PyTorch's cache now. Blocks of that size cannot serve a
     # multi-GiB activation, and a driver that overcommits does not make PyTorch
     # drop them first. Return them, or the device usage does not go down.
@@ -195,6 +254,7 @@ def protect_workspace(device, protected, workspace, runtime, already_reclaimed):
     after = snapshot(device)
     result.update(moved=moved, encoder_after=encoder.loaded_size(),
                   after=after, status="offload_error" if "error" in result
-                  else "recovered" if after and _available(after) >= workspace
+                  else "recovered" if after and _available(after) + (
+                      min(pool_credit, after["reusable"])) >= workspace
                   else "unconfirmed" if after is None else "shortfall")
     return result

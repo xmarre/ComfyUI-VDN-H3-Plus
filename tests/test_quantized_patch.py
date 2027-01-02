@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import pytest
 import torch
 from torch import nn
 import torch.nn.functional as F
 
+import comfy.model_management
 import comfy.model_patcher
 
+from vdn_h3 import apply
 from vdn_h3.apply import apply_adapters
 
 
@@ -189,3 +192,43 @@ def test_bypass_repeated_custom_weight_clone_cycles_do_not_accumulate():
             clone.unpatch_model(device_to=torch.device("cpu"))
         assert module.forward == true_forward, cycle
         assert torch.equal(module.weight, base_weight), cycle
+
+
+class CudaLike(torch.Tensor):
+    """A host tensor that reports a CUDA device until it is copied to the host."""
+
+    @property
+    def device(self):
+        return torch.device("cuda", 0)
+
+    def to(self, *args, **kwargs):
+        return self.as_subclass(torch.Tensor).clone()
+
+
+@pytest.mark.parametrize("host_ratio,moved", [(4, True), (1, False)])
+def test_fused_originals_do_not_stay_on_the_device(monkeypatch, host_ratio, moved):
+    model, patcher = _patcher()
+    module = model.diffusion_model.fc2
+    original = module.weight.detach().clone()
+    monkeypatch.setattr(apply, "_int8_fused_fc2", lambda dm, modules: list(modules))
+    monkeypatch.setattr(comfy.model_management, "get_free_memory", lambda device: host_ratio * original.nbytes)
+    converted = {"default": {"fc2": (torch.randn(3, 8), torch.randn(8, 3), 1.0)}}
+    report = apply_adapters(patcher, converted, 1.0, mode="bypass", stage_path=None)
+    assert report["default"]["fused_native_targets"] == 1
+
+    key = "diffusion_model.fc2.weight"
+    clone = patcher.clone()
+    clone.add_patches({"diffusion_model.other": (torch.zeros(1),)})
+    patch = clone.patch_weight_to_device
+
+    def patch_on_device(name, *args, **kwargs):
+        patch(name, *args, **kwargs)
+        saved = clone.backup[name]
+        clone.backup[name] = saved._replace(weight=saved.weight.detach().as_subclass(CudaLike))
+
+    monkeypatch.setattr(clone, "patch_weight_to_device", patch_on_device)
+    clone.patch_model(device_to=torch.device("cpu"))
+    assert not torch.equal(module.weight, original)
+    assert (type(clone.backup[key].weight) is CudaLike) is not moved
+    clone.unpatch_model(torch.device("cpu"))
+    torch.testing.assert_close(module.weight.detach().as_subclass(torch.Tensor), original, rtol=0, atol=0)
